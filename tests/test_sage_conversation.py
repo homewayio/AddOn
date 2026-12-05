@@ -18,6 +18,7 @@ from homeway_linuxhost.sage.sagehandler import SageHandler
 from homeway_linuxhost.sage.sagehistory import SageHistory
 from homeway.buffer import Buffer
 from homeway.compression import Compression
+from homeway.Proto.SageDataTypesFormats import SageDataTypesFormats
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
@@ -28,11 +29,12 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         history = SageHistory(logger)
         home = Mock()
         home.GetStatesAndLiveContext.return_value = (None, None)
+        home.HaConnection.GetHomeAssistantVersionString.return_value = "2026.12.0"
         language = Mock()
         language.GetConversationLanguage.return_value = "en"
         manager = Mock()
         # Each emoji takes two UTF-16 code units on the service. The first answer exceeds both text limits.
-        manager.Chat = AsyncMock(side_effect=["🙂" * 2100, "second answer", "third answer"])
+        manager.Chat = AsyncMock(side_effect=[("🙂" * 2100, False), ("second answer", False), ("third answer", False)])
         handler = SageHandler(logger, Mock(), manager, home, history, language, Mock(), Mock(), Mock())
 
         with patch.object(handler, "write_event", new_callable=AsyncMock) as write:
@@ -65,12 +67,48 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         assert [call.args[-1] for call in manager.Chat.await_args_list] == ["fr", "en", "en"]
 
 
+    async def test_listen_again_requires_a_capable_ha_and_an_explicit_service_flag(self) -> None:
+        logger = logging.getLogger(__name__)
+        home = Mock()
+        home.GetStatesAndLiveContext.return_value = (None, None)
+        manager = FiberManager(logger)
+        history = SageHistory(logger)
+        handler = SageHandler(logger, Mock(), manager, home, history, Mock(), Mock(), Mock(), Mock())
+
+        async def check(version: Optional[str], text: str, flag: Optional[bool], optedIn: bool, listenAgain: bool) -> None:
+            home.HaConnection.GetHomeAssistantVersionString.return_value = version
+            async def send(_requestType: int, data: Buffer, _createContext: Any, receive: Any, *_args: Any, **_kwargs: Any) -> bool:
+                request = json.loads(data.GetBytesLike().decode("utf-8"))
+                assert request.get("SupportsContinueConversation", False) == optedIn
+                context = Mock()
+                context.DataType.return_value = SageDataTypesFormats.Text if flag is None else SageDataTypesFormats.Json
+                payload = text if flag is None else json.dumps({"Text": text, "ContinueConversation": flag})
+                return await receive(200, None, Buffer(payload.encode("utf-8")), context, True)
+
+            with patch.object(manager, "_SendAndReceive", new=send), patch.object(handler, "write_event", new_callable=AsyncMock) as write:
+                await handler.handle_event(Transcript("Hello", language="en", context={"conversation_id": "turn"}).event())
+            write.assert_awaited_once()
+            assert write.await_args is not None
+            expected:Dict[str, Any] = {"text": text}
+            if listenAgain:
+                expected["continue_conversation"] = True
+            assert write.await_args.args[0].data == expected
+            assert history.GetHistoryMessagesJsonObj()[-1] == {"Type": "Assistant", "Text": text, "ConversationId": "turn"}
+
+        await check("2026.12.0", "Tell me which room.", True, True, True)
+        await check("2026.12.0", "Who knew?", False, True, False)
+        await check("2026.12.0", "Legacy service?", None, True, False)
+        await check("2026.11.4", "Older HA.", True, False, False)
+        await check(None, "Unknown HA.", True, False, False)
+
+
     async def test_auth_abort_is_a_wyoming_error_and_never_enters_assistant_history(self) -> None:
         logger = logging.getLogger(__name__)
         history = SageHistory(logger)
         home = Mock()
         home.GetStatesAndLiveContext.return_value = (None, None)
         home.GetSageHomeContext.return_value = None
+        home.HaConnection.GetHomeAssistantVersionString.return_value = "2026.12.0"
         manager = FiberManager(logger)
         fabric = Mock()
         manager.SetFabric(fabric)

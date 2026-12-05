@@ -2,7 +2,7 @@ import sys
 import json
 import logging
 import threading
-from typing import Awaitable, Callable, List, Dict, Optional
+from typing import Awaitable, Callable, List, Dict, Optional, Tuple
 import octoflatbuffers
 
 from homeway.sentry import Sentry
@@ -230,7 +230,7 @@ class FiberManager(IFiberManager):
         return True
 
 
-    # Takes a chat json object and returns the assistant's response text.
+    # Returns the assistant's text and whether HA should listen for a reply.
     # If the service sent an error for the user, pass it back to the Wyoming handler.
     async def Chat(self,
                    requestJson:str,
@@ -238,7 +238,7 @@ class FiberManager(IFiberManager):
                    states:Optional[CompressionResult],
                    liveContext:Optional[CompressionResult],
                    languageCode:Optional[str]
-                   ) -> Optional[str]:
+                   ) -> Optional[Tuple[str, bool]]:
 
         # Our data type is a json string.
         def createDataContextOffset(builder:octoflatbuffers.Builder) -> int:
@@ -246,7 +246,7 @@ class FiberManager(IFiberManager):
 
         # We expect the onDataStreamReceived handler to be called once, with the full response.
         class ResponseContext:
-            Bytes:Optional[Buffer] = None
+            Reply:Optional[Tuple[str, bool]] = None
             StatusCode:Optional[int] = None
             ErrorMessage:Optional[str] = None
         response:ResponseContext = ResponseContext()
@@ -268,14 +268,18 @@ class FiberManager(IFiberManager):
                 response.StatusCode = 620
                 raise Exception("Sage Chat got a response with no data or data context?")
 
-            # This data format must be text.
             dataType = dataContext.DataType()
-            if dataType != SageDataTypesFormats.Text:
-                response.StatusCode = 500
-                raise Exception("Sage Chat got a response that wasn't text?")
-
-            # Set the text.
-            response.Bytes = data
+            if dataType == SageDataTypesFormats.Text:
+                # Older services send just the text for every reply.
+                response.Reply = (data.GetBytesLike().decode("utf-8"), False)
+            elif dataType == SageDataTypesFormats.Json:
+                reply:Dict[str, object] = json.loads(data.GetBytesLike().decode("utf-8"))
+                text = reply.get("Text") if isinstance(reply, dict) else None
+                if not isinstance(text, str):
+                    raise ValueError("Sage Chat got a response without reply text.")
+                response.Reply = (text, reply.get("ContinueConversation") is True)
+            else:
+                raise ValueError(f"Sage Chat got an unexpected response format: {dataType}")
             return True
 
         # Encode the input json string.
@@ -301,12 +305,9 @@ class FiberManager(IFiberManager):
         # If we failed, we always return None.
         if result is False:
             return None
-        if response.Bytes is None:
+        if response.Reply is None:
             self.Logger.error("Sage Chat didn't fail the status code but has no text?")
-            return None
-
-        # Decode the text response
-        return response.Bytes.GetBytesLike().decode("utf-8")
+        return response.Reply
 
 
     # A helper function that allows us to send messages for many different types of actions.

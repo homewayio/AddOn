@@ -134,9 +134,12 @@ class SageHandler(AsyncEventHandler, ISageHandler):
             self.SageHistory.AddUserText(newMsg, conversationId)
 
             # Build the request.
-            request = {
+            request:Dict[str, Any] = {
                 "Messages" : self.SageHistory.GetHistoryMessagesJsonObj(),
             }
+            supportsContinueConversation = self._SupportsContinueConversation()
+            if supportsContinueConversation:
+                request["SupportsContinueConversation"] = True
             requestJsonStr = json.dumps(request)
 
             # Get the home context, which is all of the entities and their relationships.
@@ -157,25 +160,29 @@ class SageHandler(AsyncEventHandler, ISageHandler):
             # Make the request.
             start = time.time()
             try:
-                responseText = await self.FiberManager.Chat(requestJsonStr, homeContext, states, liveContext, languageCode)
+                reply = await self.FiberManager.Chat(requestJsonStr, homeContext, states, liveContext, languageCode)
             except SageServiceError as e:
                 await self.WriteError(str(e))
                 return False
 
             # Check the result
-            if responseText is None:
+            if reply is None:
                 await self.WriteError("Homeway Sage failed to answer the request.")
                 return False
 
             # Keep as much of the answer as HA can speak. Only the copy that goes into the next chat
             # request needs to fit the smaller history limit.
+            responseText, continueConversation = reply
             responseText = self._EnforceMaxStringLength(responseText, SageHandler.c_MaxSpeakTextLength)
             self.Logger.debug(f"Sage - Transcript End - Time: {time.time() - start} - {newMsg} -> {responseText} -")
             historyText = self._EnforceMaxStringLength(responseText, SageHandler.c_MaxChatMessageLength)
             self.SageHistory.AddAssistantText(historyText, conversationId)
 
-            # Send the response back to the client.
-            await self.write_event(Handled(responseText).event())
+            handled = Handled(responseText).event()
+            if supportsContinueConversation and continueConversation:
+                # Set the wire field directly so older Python installs using Wyoming 1.8 can send it too.
+                handled.data["continue_conversation"] = True
+            await self.write_event(handled)
             return True
 
         if SynthesizeStart.is_type(event.type):
@@ -229,6 +236,19 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         # For all other events, return True.
         # Returning False will disconnect the client.
         return True
+
+
+    # HA 2026.12 added support for re-opening the microphone after a Wyoming reply.
+    # Only let Sage ask for a follow-up when we know HA will listen for the answer.
+    def _SupportsContinueConversation(self) -> bool:
+        version = self.HomeContext.HaConnection.GetHomeAssistantVersionString()
+        if not version:
+            return False
+        try:
+            parts = version.split(".")
+            return (int(parts[0]), int(parts[1])) >= (2026, 12)
+        except (IndexError, ValueError):
+            return False
 
 
     # Makes one service request for the reply and sends the audio to HA as it comes back.
