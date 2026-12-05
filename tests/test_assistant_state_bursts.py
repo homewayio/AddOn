@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from homeway.httpsessions import HttpSessions
 from homeway_linuxhost.ha.eventhandler import EventHandler
 from homeway_linuxhost.ha.homecontext import HomeContext
+from homeway.httpsessions import HttpSessions
 
 
 class AssistantStateBurstTests(unittest.TestCase):
@@ -372,7 +372,8 @@ class AssistantStateBurstTests(unittest.TestCase):
         events = self.drain_due()
         # Lifecycle removal goes first (Alexa only), followed by the latest state update (Google only).
         self.assertEqual(len(events), 2)
-        removal, stateUpdate = events
+        removal = events[0]
+        stateUpdate = events[1]
         self.assertNotIn("NewState", removal)
         self.assertEqual((removal["IsUpdateForAlexa"], removal["IsUpdateForGoogle"]), (True, False))
         self.assertEqual(stateUpdate["NewState"]["attributes"]["brightness"], 94)

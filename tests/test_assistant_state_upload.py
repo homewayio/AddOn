@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 
 import requests
 
+from homeway_linuxhost.ha.eventhandler import EventHandler, PreparedEvent
 from homeway.httpsessions import HttpSessions
 from homeway.sentry import Sentry
-from homeway_linuxhost.ha.eventhandler import EventHandler, PreparedEvent
 
 
 class AssistantStateUploadTests(unittest.TestCase):
