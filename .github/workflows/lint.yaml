@@ -86,10 +86,9 @@ jobs:
       # This crazy script is needed to ensure that we always run pylint
       # on all of the files in the repo and the path is set correctly for it to work.
       - name: 👖 Running Pylint
-        env:
-          PYTHONPATH: ${{ github.workspace }}
         run: |
           python - <<'PY'
+          import os
           import subprocess
           import sys
           from pathlib import Path
@@ -135,7 +134,10 @@ jobs:
 
           def run_pylint(target: Path) -> bool:
               print(f"Running pylint on {target}...")
-              result = subprocess.run(["pylint", str(target)], check=False)
+              # Tests import from the add-on directory, while the installer imports from the repository root.
+              import_root = repo_root / "homeway" if target.parts[0] == "tests" else repo_root
+              env = {**os.environ, "PYTHONPATH": str(import_root.resolve())}
+              result = subprocess.run(["pylint", str(target)], env=env, check=False)
               return result.returncode == 0
 
           success = True

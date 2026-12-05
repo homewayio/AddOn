@@ -2,6 +2,7 @@
 
 # pylint: disable=import-error,no-name-in-module,protected-access
 
+import json
 import logging
 import threading
 import unittest
@@ -67,16 +68,44 @@ class StateEventExposureTests(unittest.TestCase):
             self.state_changed("light.private")
             self.state_changed("light.alexa")
             wait.assert_not_called()
-        queued = self.handler.EventSendThreadedQueue.Queue
-        self.assertEqual([(event["EntityId"], needsLookup) for event, needsLookup in queued], [
-            ("light.cold_cache", True), ("light.missing", True), ("light.alexa", False),
+        self.assertEqual(list(self.handler.PendingStates.keys()), [
+            "light.cold_cache", "light.missing", "light.alexa",
         ])
-        self.assertTrue(queued[-1][0]["IsUpdateForAlexa"])
-        self.assertFalse(queued[-1][0]["IsUpdateForGoogle"])
+
+    def test_non_assistant_attributes_do_not_queue_or_burn_burst_tokens(self) -> None:
+        entityId = "media_player.kitchen"
+
+        def update(newAttributes:Dict[str, Any]) -> None:
+            self.handler.OnEvent({"event_type": "state_changed", "data": {
+                "entity_id": entityId,
+                "old_state": {"state": "playing", "attributes": {"friendly_name": "Kitchen", "media_position": 0}},
+                "new_state": {"state": "playing", "attributes": {"friendly_name": "Kitchen", **newAttributes}},
+            }}, None)
+
+        # Playback progress, artwork, group metadata, and random integration attributes should all be ignored.
+        for position in range(15):
+            update({
+                "media_position": position,
+                "media_duration": 240,
+                "media_title": "Track",
+                "entity_picture": "/art",
+                "active_child": "media_player.speaker_1",
+                "linkquality": 100 + position,
+                "last_seen": f"2026-12-05T01:00:{position:02d}Z",
+            })
+        self.assertNotIn(entityId, self.handler.PendingStates)
+        self.assertNotIn(entityId, self.handler.EntityRateLimiters)
+
+        # Changing a real assistant attribute (like volume_level) queues right away and strips noise on the wire.
+        update({"media_position": 16, "linkquality": 142, "volume_level": 0.8})
+        self.assertIn(entityId, self.handler.PendingStates)
+        pending = self.handler.PendingStates[entityId]
+        self.assertEqual(pending.Latest.WireState["attributes"], {"friendly_name": "Kitchen", "volume_level": 0.8})
 
     def test_upload_worker_uses_refreshed_exposure_for_cache_misses(self) -> None:
-        self.state_changed("light.private")
-        self.state_changed("light.new")
+        with patch("homeway_linuxhost.ha.eventhandler.time.monotonic", return_value=0.0):
+            self.state_changed("light.private")
+            self.state_changed("light.new")
 
         def publish_registry(timeout: float) -> bool:
             del timeout
@@ -86,15 +115,17 @@ class StateEventExposureTests(unittest.TestCase):
             }
             return True
 
-        with patch.object(self.context.CacheUpdatedEvent, "wait", side_effect=publish_registry) as wait, patch.object(
-            HttpSessions, "GetSession"
-        ) as getSession:
+        with patch("homeway_linuxhost.ha.eventhandler.time.monotonic", return_value=1.0), patch.object(
+            self.context.CacheUpdatedEvent, "wait", side_effect=publish_registry
+        ) as wait, patch.object(HttpSessions, "GetSession") as getSession:
             post = getSession.return_value.post
             post.return_value.status_code = 200
-            self.assertTrue(self.handler._ProcessSendEvents(self.handler.EventSendThreadedQueue.Queue))
+            with self.handler.WakeCondition:
+                batch = self.handler._TakeReadyBatchLocked(1.0)
+            self.assertEqual(self.handler._ProcessBatch(batch), "sent")
             wait.assert_called_once()
             post.assert_called_once()
-            events = post.call_args[1]["json"]["Events"]
+            events = json.loads(post.call_args[1]["data"])["Events"]
             self.assertEqual([event["EntityId"] for event in events], ["light.new"])
             self.assertFalse(events[0]["IsUpdateForAlexa"])
             self.assertTrue(events[0]["IsUpdateForGoogle"])

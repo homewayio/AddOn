@@ -24,6 +24,7 @@ class ThreadedQueue:
                  backoffDelaySec:Optional[float]=None,                # If back off is enabled, this is the initial delay to apply when back off is triggered.
                  backoffMaxDelaySec:Optional[float]=None,             # If back off is enabled, this is the maximum delay to apply.
                  backoffMultiplier:Optional[float]=None,              # If back off is enabled, this is the multiplier to apply to the delay each time back off is triggered.
+                 maxBatchSize:Optional[int]=None,                     # Optional limit on the number of events handed to a callback at once.
                  ) -> None:
         self.Logger = logger
         self.Name = name
@@ -36,6 +37,8 @@ class ThreadedQueue:
         self.MaxQueueSize = 5000
         if maxQueueSize is not None:
             self.MaxQueueSize = maxQueueSize
+        self.MaxBatchSize = maxBatchSize
+        self.DroppedItems = 0
 
         # Backoff logic
         # Set the defaults first so the values aren't optional.
@@ -69,9 +72,32 @@ class ThreadedQueue:
     def Add(self, event:Any) -> None:
         with self.Lock:
             self.Queue.append(event)
+            self._TrimQueue()
             if self.MinTimeSinceLastAddSec is not None:
                 self.LastAddTime = time.time()
         self.ThreadEvent.set()
+
+
+    # Called with the lock held. Bound waiting events even while the callback is blocked on network I/O.
+    def _TrimQueue(self) -> None:
+        excess = len(self.Queue) - self.MaxQueueSize
+        if excess > 0:
+            del self.Queue[:excess]
+            self.DroppedItems += excess
+
+
+    def _TakeBatch(self) -> List[Any]:
+        with self.Lock:
+            if self.DroppedItems:
+                self.Logger.warning(f"{self.Name} - Queue exceeded {self.MaxQueueSize} events, dropped {self.DroppedItems} oldest events")
+                self.DroppedItems = 0
+            if self.MaxBatchSize is None or len(self.Queue) <= self.MaxBatchSize:
+                batch = self.Queue
+                self.Queue = []
+            else:
+                batch = self.Queue[:self.MaxBatchSize]
+                del self.Queue[:self.MaxBatchSize]
+            return batch
 
 
     # The worker thread that processes the queued events.
@@ -141,15 +167,7 @@ class ThreadedQueue:
                         self.Logger.debug(f"{self.Name} - Backing off for {delay:.2f} seconds (hit {self.BackoffHitsInWindow} in window)")
                         time.sleep(delay)
 
-                # Swap the queue out.
-                queueToProcess:List[Any] = []
-                with self.Lock:
-                    queueToProcess = self.Queue
-                    self.Queue = []
-                # Check the max queue size and trim if needed.
-                if len(queueToProcess) > self.MaxQueueSize:
-                    self.Logger.warning(f"{self.Name} - Queue size {len(queueToProcess)} exceeds MaxQueueSize of {self.MaxQueueSize}, dropping oldest events")
-                    queueToProcess = queueToProcess[-self.MaxQueueSize:]
+                queueToProcess = self._TakeBatch()
 
                 # Use a try catch around the callback to ensure we catch any exceptions and re-queue the events.
                 try:
@@ -163,6 +181,7 @@ class ThreadedQueue:
                 # If we failed to process, re-add the events to the queue.
                 with self.Lock:
                     self.Queue = queueToProcess + self.Queue
+                    self._TrimQueue()
                     self.Logger.warning(f"{self.Name} - Callback failed to process events, re-adding to queue. Queue size is now {len(self.Queue)}")
 
                 # Sleep a little, and then retry.
