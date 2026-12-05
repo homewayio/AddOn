@@ -137,8 +137,9 @@ class StateEventExposureTests(unittest.TestCase):
         self.context.FullEntityMap = {"light.hall": {"name": "Hall"}}
         for response in (None, {"success": False}, {"success": True}):
             registry.Entities = response
-            with self.assertLogs(self.context.Logger, level="WARNING"):
+            with patch.object(self.context.Logger, "warning") as warning:
                 self.assertIsNone(self.context._HandleAllObjectsResult(registry))
+            warning.assert_called()
             self.assertIn("light.hall", self.context.FullEntityMap)
             self.assertFalse(self.context.CacheUpdatedEvent.is_set())
 

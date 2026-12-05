@@ -6,6 +6,7 @@ import asyncio
 import logging
 import unittest
 from functools import partial
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -76,9 +77,10 @@ class SageCatalogTests(unittest.TestCase):
                 self.assertIs(cachedInfo, await catalog.GetInfoEvent())
                 refreshTask = catalog.RefreshTask
                 assert refreshTask is not None
-                with self.assertLogs(logger, level="WARNING"):
+                with patch.object(logger, "warning") as warning:
                     sendResponse.set()
                     await refreshTask
+                warning.assert_called()
                 self.assertIs(cachedInfo, await catalog.GetInfoEvent())
                 self.assertIsNone(catalog.RefreshTask)
                 self.assertGreater(catalog.NextRefreshTimeSec, asyncio.get_running_loop().time())
