@@ -1,6 +1,15 @@
 <!-- https://developers.home-assistant.io/docs/add-ons/presentation#keeping-a-changelog -->
 <!-- This is used in the homeway UI to show updates, so keep it up to date. -->
 
+# 3.2.0
+
+- 💬 Hands-free follow-ups are here! On Home Assistant 2026.12+ with a supported voice satellite, you can answer Sage's questions without repeating the wake word.
+- ⏱️ Start a Sage timer on a supported satellite, then pause it or add a minute right from your Home Assistant dashboard!
+- 📣 You can now ask Sage to announce a timer to the whole home when it goes off.
+- 🗣️ Sage now uses your Assist language for speech recognition across 100+ languages and picks up short replies like “yes” more reliably.
+- 🔊 Upgraded our ElevenLabs voices to Eleven v4 Turbo with support for 91 languages! [Preview the Elite Supporter voices.](https://homeway.io/sage-settings?source=addon_changelog)
+- 🏠 More reliable device updates for Alexa and Google Home in busy homes.
+
 # 3.1.2-5
 
 - Working around a Home Assistant server bug that prevented the new maps from rendering correctly.
