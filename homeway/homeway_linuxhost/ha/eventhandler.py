@@ -3,7 +3,7 @@ import time
 import json
 import logging
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from homeway.sentry import Sentry
 from homeway.httpsessions import HttpSessions
@@ -222,28 +222,31 @@ class EventHandler:
         # For a removal newState_CanBeNone will be None. We will send to both alexa and google, they will handle ignoring it if needed.
         isUpdateForAlexa = True
         isUpdateForGoogle = True
-        # Check if this is not a removal.
-        if newState_CanBeNone is not None:
-            if self.HomeContext is not None:
-                # Note this CAN NOT force a refresh or it will cause a storm if a lot of events come in.
-                fullEntityDict = self.HomeContext.GetEntityById(entityId, forceRefresh=False)
-                if fullEntityDict is not None:
-                    isUpdateForAlexa  = self.HomeContext.IsExposeToAssistant(fullEntityDict, checkAlexa=True)
-                    isUpdateForGoogle = self.HomeContext.IsExposeToAssistant(fullEntityDict, checkGoogle=True)
-                    if isUpdateForAlexa is False and isUpdateForGoogle is False:
-                        # Not exposed to either assistant, we ignore this event.
-                        return
-                    # Also check if it's disabled.
-                    if self.HomeContext.IsDisabled(fullEntityDict):
-                        # Disabled, we ignore this event.
-                        return
+        needsExposureLookup = False
+        if newState_CanBeNone is not None and self.HomeContext is not None:
+            fullEntityDict = self.HomeContext.GetEntityById(entityId)
+            if fullEntityDict is None:
+                # The send worker can wait for registry replies while this thread keeps reading them.
+                needsExposureLookup = True
+            else:
+                isUpdateForAlexa, isUpdateForGoogle = self._GetAssistantTargets(self.HomeContext, fullEntityDict)
+                if not (isUpdateForAlexa or isUpdateForGoogle):
+                    return
 
         # If we get here, this is an status change we want to send.
         # Build the dict we will send and validate that everything we need to send is there.
         e = self._GetSendEventAndValidate(entityId, isUpdateForAlexa, isUpdateForGoogle, newState_CanBeNone, oldState_CanBeNone)
         if e is None:
             return
-        self._QueueSendEvent(entityId, e)
+        self._QueueSendEvent(entityId, e, needsExposureLookup=needsExposureLookup)
+
+
+    @staticmethod
+    def _GetAssistantTargets(homeContext:IHomeContext, entity:Dict[str, Any]) -> Tuple[bool, bool]:
+        if homeContext.IsDisabled(entity):
+            return False, False
+        return (homeContext.IsExposeToAssistant(entity, checkAlexa=True),
+                homeContext.IsExposeToAssistant(entity, checkGoogle=True))
 
 
     def _HandleEntityRegistryUpdatedEvent(self, eventRoot:Dict[str, Any]) -> None:
@@ -426,7 +429,7 @@ class EventHandler:
         return sendEvent
 
 
-    def _QueueSendEvent(self, entityId:str, sendEvent:Dict[str, Any], forceSend:bool = False) -> None:
+    def _QueueSendEvent(self, entityId:str, sendEvent:Dict[str, Any], forceSend:bool = False, needsExposureLookup:bool = False) -> None:
         # We collapse individual calls in to a single batch call based on a time threshold.
         self.Logger.debug(f"_QueueSendEvent called `{entityId}`")
         with self.Lock:
@@ -460,7 +463,7 @@ class EventHandler:
                     self.SpammyEntityDict[entityId] = 1
 
             # Add this event to the queue.
-            self.EventSendThreadedQueue.Add(sendEvent)
+            self.EventSendThreadedQueue.Add((sendEvent, needsExposureLookup))
 
 
     def _FireHomeContextUpdateCallback(self) -> None:
@@ -470,7 +473,7 @@ class EventHandler:
 
 
     # If true is returned, the event was processed. If false, the events will be re-queued.
-    def _ProcessSendEvents(self, events:List[Dict[str, Any]]) -> bool:
+    def _ProcessSendEvents(self, pendingEvents:List[Tuple[Dict[str, Any], bool]]) -> bool:
 
         # Ensure we have an API key.
         if self.HomewayApiKey is None or len(self.HomewayApiKey) == 0:
@@ -478,8 +481,27 @@ class EventHandler:
             time.sleep(10.0)
             return False
 
-        self.Logger.debug(f"_StateChangeSender is sending {(len(events))} assistant state change events.")
         try:
+            events:List[Dict[str, Any]] = []
+            refreshed = False
+            for event, needsExposureLookup in pendingEvents:
+                if needsExposureLookup and self.HomeContext is not None:
+                    entity = self.HomeContext.GetEntityById(event["EntityId"])
+                    if entity is None and not refreshed:
+                        # A batch can contain many events for entities missing from the same registry snapshot.
+                        entity = self.HomeContext.GetEntityById(event["EntityId"], forceRefresh=True)
+                        refreshed = True
+                    # Entities still absent after lookup retain the existing fallback to both assistants.
+                    if entity is not None:
+                        alexa, google = self._GetAssistantTargets(self.HomeContext, entity)
+                        if not (alexa or google):
+                            continue
+                        event = dict(event, IsUpdateForAlexa=alexa, IsUpdateForGoogle=google)
+                events.append(event)
+            if not events:
+                return True
+
+            self.Logger.debug(f"_StateChangeSender is sending {len(events)} assistant state change events.")
             # Make the call.
             url = "https://homeway.io/api/plugin-api/statechangeevents"
             if self.DevLocalHomewayServerAddress is not None:

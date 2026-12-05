@@ -18,6 +18,11 @@ from homeway.Proto.SageDataTypesFormats import SageDataTypesFormats
 from .fabric import Fabric
 from .interfaces import IFiberManager
 
+# The service can include a message for HA when it closes a stream with an error.
+class SageServiceError(Exception):
+    pass
+
+
 # Manages the fiber streams being sent over Fabric.
 class FiberManager(IFiberManager):
 
@@ -28,6 +33,9 @@ class FiberManager(IFiberManager):
         # Used to keep track of pending request contexts.
         self.StreamContextLock = threading.Lock()
         self.StreamContextMap:Dict[int, StreamContext] = {}
+        # The add-on shares one Listen stream. Its handler sets this so a late audio-stop
+        # or disconnect from the previous recording can't close the new one.
+        self.ListenOwner:Optional[object] = None
         self.StreamId = 1
 
 
@@ -207,9 +215,11 @@ class FiberManager(IFiberManager):
 
         # Check if either of the error systems are set.
         if response.ErrorMessage is not None:
-            self.Logger.error(f"Sage Speak failed with error msg: {response.ErrorMessage}")
-            return False
+            raise SageServiceError(response.ErrorMessage)
         if response.StatusCode is not None and response.StatusCode != 200:
+            errorStr = self._MapErrorStatusCodeToUserStr(response.StatusCode)
+            if errorStr is not None:
+                raise SageServiceError(errorStr)
             self.Logger.error(f"Sage Speak failed with status code {response.StatusCode}")
             return False
 
@@ -221,7 +231,7 @@ class FiberManager(IFiberManager):
 
 
     # Takes a chat json object and returns the assistant's response text.
-    # Returns None on failure.
+    # If the service sent an error for the user, pass it back to the Wyoming handler.
     async def Chat(self,
                    requestJson:str,
                    homeContext:Optional[CompressionResult],
@@ -277,16 +287,14 @@ class FiberManager(IFiberManager):
 
         # If the error string or status code is set at any time, we failed, regardless of the mode.
         # Check these before anything else, to ensure they get handled.
-        # Note, the server might also return a valid response but override the response text with the error.
         if response.ErrorMessage is not None:
-            # Return the raw string, since it's intended to send to the user.
-            return response.ErrorMessage
+            raise SageServiceError(response.ErrorMessage)
 
         if response.StatusCode is not None and response.StatusCode != 200:
             # In some special cases, we want to map the status code to a user message.
             errorStr = self._MapErrorStatusCodeToUserStr(response.StatusCode)
             if errorStr is not None:
-                return errorStr
+                raise SageServiceError(errorStr)
             self.Logger.error(f"Sage Chat failed with status code {response.StatusCode}")
             return None
 
@@ -386,7 +394,7 @@ class FiberManager(IFiberManager):
                 if context.StatusCode is not None or context.IsAborted:
                     # If the stream was aborted, fire the callback and return False
                     # ErrorMessage is either None or a string to send to the user.
-                    if context.StatusCode is None or context.StatusCode < 500:
+                    if context.StatusCode is None or context.StatusCode < 300:
                         context.StatusCode = 620
                     await onDataStreamReceivedCallbackAsync(context.StatusCode, context.ErrorMessage, None, None, True)
                     return False
@@ -422,7 +430,7 @@ class FiberManager(IFiberManager):
                 # Check for a stream abort, before we check if there's no data.
                 if context.IsAborted:
                     self.Logger.error(f"Sage message stream was aborted: {statusCode}")
-                    if statusCode is None or statusCode < 500:
+                    if statusCode is None or statusCode < 300:
                         statusCode = 620
                     await onDataStreamReceivedCallbackAsync(statusCode, errorMessage, None, None, True)
                     return False

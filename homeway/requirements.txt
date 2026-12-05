@@ -18,7 +18,8 @@
 #   certifi - We use to keep certs on the device that we need for let's encrypt. So we want to keep it fresh.
 #   httpx - Is an asyncio http lib. It seems to be required by dnspython, but dnspython doesn't enforce it. We had a user having an issue that updated to 0.24.0, and it resolved the issue.
 #   urllib3 - There is a bug with parsing headers in versions older than 1.26.? (https://github.com/diyan/pywinrm/issues/269). At least 1.26.6 fixes it, ubt we decide to just stick with a newer version.
-#   wyoming - For sage and the local assist APIs. We have built or logic on 1.6 and since this isn't a huge lib we will lock to that.
+#   wyoming - We use this for Sage and the local Assist APIs. Version 1.12 requires Python 3.10, so
+#             we keep 1.8 on Python 3.8 and 3.9 so those installs can still run Sage.
 #   zeroconf - Used internally in the wyoming lib for service discovery.
 #   sentry-sdk - For error reporting. We want to keep this as current as possible to get the latest fixes and features.
 #
@@ -35,7 +36,8 @@ httpx>=0.28.1
 pyyaml
 configparser
 patch-ng>=1.19.1,<2.0
-wyoming>=1.8.0,<1.9
+wyoming>=1.12.0,<1.13; python_version >= "3.10"
+wyoming>=1.8.0,<1.9; python_version < "3.10"
 zeroconf>=0.136.2,<0.149.0
 sentry-sdk>=2.44.0,<3
 #zstandard <version> - Installed dynamically if the platform supports it.

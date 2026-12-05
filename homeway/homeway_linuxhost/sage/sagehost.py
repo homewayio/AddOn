@@ -13,6 +13,7 @@ from homeway.interfaces import IHomeAssistantWebSocket
 from ..ha.homecontext import HomeContext
 
 from .fabric import Fabric
+from .sagecatalog import SageCatalog
 from .sagehandler import SageHandler
 from .sagehistory import SageHistory
 from .fibermanager import FiberManager
@@ -104,17 +105,23 @@ class SageHost:
             self.Logger.error("SageHost is not properly initialized, cannot start wyoming server.")
             return
 
-        # Run!
-        await server.run(
-            partial(
-                SageHandler,
-                self.Logger,
-                self.Fabric,
-                self.FiberManager,
-                self.HomeContext,
-                self.SageHistory,
-                self.SageLanguage,
-                self.SagePrefix,
-                self.DevLocalHomewayServerAddress
+        # Home Assistant opens a new connection each time it asks for our voices. Give all of
+        # the handlers the same catalog so they can reuse the info event and any pending refresh.
+        buildInfo = partial(SageHandler.BuildInfoEvent, sagePrefix=self.SagePrefix, logger=self.Logger)
+        catalog = SageCatalog(self.Logger, self.DevLocalHomewayServerAddress, buildInfo)
+        try:
+            # Run!
+            await server.run(
+                partial(
+                    SageHandler,
+                    self.Logger,
+                    self.Fabric,
+                    self.FiberManager,
+                    self.HomeContext,
+                    self.SageHistory,
+                    self.SageLanguage,
+                    catalog
+                )
             )
-        )
+        finally:
+            await catalog.Close()

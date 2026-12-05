@@ -155,31 +155,27 @@ class HomeContext(IHomeContext):
         return self.FullDeviceAndEntityTree
 
 
-    # Does a live query for the current states and returns them as and a the live context as compression results.
-    def GetStatesAndLiveContext(self) -> Tuple[Optional[CompressionResult], Optional[CompressionResult]]:
+    # Does a live query for the current states and returns the states and live context as compression results.
+    # If HA told us which satellite or device the request came from, pass those IDs along so we can find its room.
+    def GetStatesAndLiveContext(self, satelliteId:Optional[str]=None, deviceId:Optional[str]=None) -> Tuple[Optional[CompressionResult], Optional[CompressionResult]]:
         start = time.time()
         filterTime = 0.0
         try:
             # Query for the states
             states = self._QueryCurrentState()
-            if states is None:
+            activeAssistEntityId = None
+            stateContextStr = None
+            if states is not None:
+                filterTime = time.time()
+                states, activeAssistEntityId = self._FilterStateList(states, useSageFiltering=True, domainsFilter=None)
+                stateContextStr = json.dumps({"EntityStates": states}, separators=(',', ':'))
+            elif satelliteId is None and deviceId is None:
                 return None, None
 
-            # Filter out what we don't want.
-            filterTime = time.time()
-            (states, activeAssistEntityId) = self._FilterStateList(states, useSageFiltering=True, domainsFilter=None)
-
-            # Build the result wrapper.
-            # These are part of the server shared model, so we can't change them.
-            stateContext = {
-                "EntityStates": states
-            }
-
-            # Build the live context, even if the active assist entity id is None.
-            liveContext = self._BuildLiveContext(activeAssistEntityId)
+            # If the state query failed, the registry can still tell us which room HA sent the request from.
+            liveContext = self._BuildLiveContext(activeAssistEntityId, satelliteId, deviceId)
 
             # Use separators to reduce size.
-            stateContextStr = json.dumps(stateContext, separators=(',', ':'))
             liveContextStr = None
             if liveContext is not None:
                 liveContextStr = json.dumps(liveContext, separators=(',', ':'))
@@ -187,10 +183,11 @@ class HomeContext(IHomeContext):
             # Now compress what we have.
             stateCompressionResult:Optional[CompressionResult] = None
             liveContextCompressionResult:Optional[CompressionResult] = None
-            with CompressionContext(self.Logger) as context:
-                b = stateContextStr.encode("utf-8")
-                context.SetTotalCompressedSizeOfData(len(b))
-                stateCompressionResult = Compression.Get().Compress(context, Buffer(b))
+            if stateContextStr is not None:
+                with CompressionContext(self.Logger) as context:
+                    b = stateContextStr.encode("utf-8")
+                    context.SetTotalCompressedSizeOfData(len(b))
+                    stateCompressionResult = Compression.Get().Compress(context, Buffer(b))
             if liveContextStr is not None:
                 with CompressionContext(self.Logger) as context:
                     b = liveContextStr.encode("utf-8")
@@ -209,20 +206,12 @@ class HomeContext(IHomeContext):
 
     # Looks up a full entity dict by its entity ID, or None if not found.
     def GetEntityById(self, entityId: str, forceRefresh:bool=False) -> Optional[Dict[str, Any]]:
-        # Since this can be used by the state event handler frequently, we use a map for fast lookups.
-        # These entities are the exact same objects that are in the full device and entity tree.
         with self.CacheLock:
-            # If we have a cached version, we are good to go.
-            if self.FullEntityMap is not None and not forceRefresh:
-                entry = self.FullEntityMap.get(entityId, None)
-                if entry is not None:
-                    return entry
+            # The websocket receive thread must be free to deliver the worker's registry replies.
+            if not forceRefresh:
+                return self.FullEntityMap.get(entityId) if self.FullEntityMap is not None else None
             self.CacheUpdatedEvent.clear()
 
-        # If we don't have a cached version, try to set the worker to go.
-        # and then wait on the cache event.
-        if forceRefresh is False:
-            self.Logger.info(f"Home Context doesn't have a entry for {entityId} and entity list, trying to force it...")
         self.WorkerGoEvent.set()
 
         # Don't wait long, we don't want to block the request.
@@ -346,7 +335,10 @@ class HomeContext(IHomeContext):
 
                 # Handle and set the result
                 parse = time.time()
-                (fullEntitiesCount, entitiesExposedToSageCount) = self._HandleAllObjectsResult(result)
+                counts = self._HandleAllObjectsResult(result)
+                if counts is None:
+                    continue
+                fullEntitiesCount, entitiesExposedToSageCount = counts
 
                 # Success!
                 self.Logger.debug(f"HomeContext worker finished. Total: {time.time() - start}s - Parse: {time.time() - parse}s - Full Entities Found: {fullEntitiesCount} - Exposed to Sage: {entitiesExposedToSageCount}")
@@ -421,7 +413,12 @@ class HomeContext(IHomeContext):
 
 
     # Parses the results, builds the output, and sets it.py
-    def _HandleAllObjectsResult(self, result:"HomeContextQueryResult") -> Tuple[int, int]:
+    def _HandleAllObjectsResult(self, result:"HomeContextQueryResult") -> Optional[Tuple[int, int]]:
+        # A failed entity query must keep the last snapshot and the worker's shorter retry interval.
+        entityResults = self._GetResultsFromHaMsg("entity", result.Entities)
+        if entityResults is None:
+            return None
+
         # We want to summarize the data down to a small structure that the model can easily understand,
         # and we also use this structure to present the device and entity to the Assistants.
         # Floors are the root bottom level
@@ -488,6 +485,8 @@ class HomeContext(IHomeContext):
 
         # Build the devices
         devices:Dict[str, Any] = {}
+        # Keep the area for each device so we can look it up when we get to the satellite entities below.
+        deviceAreas:Dict[str, str] = {}
         # We need to create a "none" device for entities that don't have a area or if we failed to find areas.
         # We will always create it now, and prune it later if it's not needed.
         # We only add the fields that are required to be there.
@@ -506,6 +505,7 @@ class HomeContext(IHomeContext):
                 # Some devices don't have areas, that's fine, we also don't need to copy it into the dest object.
                 # If the device doesn't have an area, it will get an areaId of "none".
                 areaId = self._CopyAndGetId("area_id", d, device, copyIntoDst=False, warnIfMissing=False)
+                deviceAreas[deviceId] = areaId
                 # Add the rest of the data.
                 self._CopyPropertyIfExists("entry_type", d, device)
                 self._CopyPropertyIfExists("manufacturer", d, device)
@@ -522,33 +522,42 @@ class HomeContext(IHomeContext):
         # Build the entities
         # There's no need to build a none entity, since it's the leaf nodes of the tree.
         entities:Dict[str, Any] = {}
-        entityResults = self._GetResultsFromHaMsg("entity", result.Entities)
-        if entityResults is not None:
-            for e in entityResults:
-                # Create our object and get the important ids
-                entity:Dict[str, Any] = { }
-                # We don't copy this id back into the dest object, because it's a random string that
-                # isn't used for anything beyond associate this device with the entity.
-                # Since the model doesn't need it to call any apis or add any context, we remove it for size.
-                entityId = self._CopyAndGetId("id", e, entity, copyIntoDst=False)
-                deviceId = self._CopyAndGetId("device_id", e, entity, copyIntoDst=False, warnIfMissing=False)
-                areaId = self._CopyAndGetId("area_id", e, entity, copyIntoDst=False, warnIfMissing=False)
-                # Add the rest of the data.
-                self._CopyPropertyIfExists("entity_id", e, entity)
-                self._CopyPropertyIfExists("entry_category", e, entity)
-                self._CopyPropertyIfExists("name", e, entity)
-                self._CopyPropertyIfExists("original_name", e, entity)
-                self._CopyPropertyIfExists("platform", e, entity)
-                self._CopyPropertyIfExists("labels", e, entity, destKey="label_ids")
-                # Now we add all of the properties we want in the full state tree, but we DON'T want to expose to Sage.
-                # The reason is most of these are really large, and Sage doesn't need them.
-                self._AddFullStateOptionalEntityProperties(e, entity)
-                # Set it
-                # Some entities don't have devices, so we add them to the special "none" device under the area.
-                if deviceId is None:
-                    deviceId = HomeContext.NoneString
-                self._AddToBaseMap(devices, deviceId, "entities", entityId, entity)
-                entities[entityId] = entity
+        assistDeviceContexts:List[AssistantDeviceContext] = []
+        for e in entityResults:
+            # Create our object and get the important ids
+            entity:Dict[str, Any] = { }
+            # We don't copy this id back into the dest object, because it's a random string that
+            # isn't used for anything beyond associate this device with the entity.
+            # Since the model doesn't need it to call any apis or add any context, we remove it for size.
+            entityId = self._CopyAndGetId("id", e, entity, copyIntoDst=False)
+            deviceId = self._CopyAndGetId("device_id", e, entity, copyIntoDst=False, warnIfMissing=False)
+            areaId = self._CopyAndGetId("area_id", e, entity, copyIntoDst=False, warnIfMissing=False)
+            # Keep a location for each satellite entity. One device can host satellites in different rooms.
+            satelliteId = e.get("entity_id", None)
+            if isinstance(satelliteId, str) and self._IsAssistEntityId(satelliteId):
+                # HA uses the entity's own area if the user set one. Otherwise the satellite inherits the device's area.
+                satelliteArea = areaId
+                if satelliteArea == HomeContext.NoneString:
+                    satelliteArea = deviceAreas.get(deviceId, HomeContext.NoneString)
+                satelliteFloor = areas.get(satelliteArea, {}).get("floor_id", HomeContext.NoneString)
+                assistDeviceContexts.append(AssistantDeviceContext(satelliteId, deviceId, satelliteArea, satelliteFloor))
+
+            # Add the rest of the data.
+            self._CopyPropertyIfExists("entity_id", e, entity)
+            self._CopyPropertyIfExists("entry_category", e, entity)
+            self._CopyPropertyIfExists("name", e, entity)
+            self._CopyPropertyIfExists("original_name", e, entity)
+            self._CopyPropertyIfExists("platform", e, entity)
+            self._CopyPropertyIfExists("labels", e, entity, destKey="label_ids")
+            # Now we add all of the properties we want in the full state tree, but we DON'T want to expose to Sage.
+            # The reason is most of these are really large, and Sage doesn't need them.
+            self._AddFullStateOptionalEntityProperties(e, entity)
+            # Set it
+            # Some entities don't have devices, so we add them to the special "none" device under the area.
+            if deviceId is None:
+                deviceId = HomeContext.NoneString
+            self._AddToBaseMap(devices, deviceId, "entities", entityId, entity)
+            entities[entityId] = entity
 
         # Build the labels - Do this as a list directly.
         # For these, they hang out on their own. The areas, devices, and entities will reference them by id, so this just adding context to the id.
@@ -605,25 +614,6 @@ class HomeContext(IHomeContext):
                     for d in a["devices"]:
                         # Convert the entities to a list.
                         d["entities"] = list(d.get("entities", {}).values())
-
-        # To build the live context object, we need to keep track of the context of the assist devices.
-        assistDeviceContexts:List[AssistantDeviceContext] = []
-        for f in floorsList:
-            areasList:List[Dict[str, Any]] = f.get("areas", [])
-            for a in areasList:
-                devicesList:List[Dict[str, Any]] = a.get("devices", [])
-                for d in devicesList:
-                    foundAssistDevice = False
-                    entitiesList:List[Dict[str, Any]] = d.get("entities", [])
-                    for e in entitiesList:
-                        entityIdLoop:Optional[str] = e.get("entity_id", None)
-                        if entityIdLoop is not None:
-                            if self._IsAssistEntityId(entityIdLoop):
-                                assistDeviceContexts.append(AssistantDeviceContext(entityIdLoop, d.get("id", None), a.get("area_id", None), f.get("floor_id", None)))
-                                foundAssistDevice = True
-                        if foundAssistDevice:
-                            # Break to ensure we only list each device once.
-                            break
 
         # Make a deep copy of the full tree, which is need for the GetFullDeviceAndEntityTree call.
         fullDeviceAndEntityTree = copy.deepcopy(floorsList)
@@ -975,16 +965,14 @@ class HomeContext(IHomeContext):
 
 
     # Builds the live context.
-    def _BuildLiveContext(self, activeAssistEntityId:Optional[str]) -> Dict[str, Any]:
-        # activeAssistEntityId can be None if there is no active assist.
-        assistantDeviceContext:Optional[AssistantDeviceContext] = None
-        if activeAssistEntityId is not None:
-            # Find the device context for the active assist entity.
-            with self.CacheLock:
-                for c in self.AssistantDeviceContexts:
-                    if c.EntityId == activeAssistEntityId:
-                        assistantDeviceContext = c
-                        break
+    def _BuildLiveContext(self, activeAssistEntityId:Optional[str], satelliteId:Optional[str]=None, deviceId:Optional[str]=None) -> Dict[str, Any]:
+        # If HA didn't send either ID, we can still look for the satellite that's listening or responding.
+        # Only do this for a request with no origin, since another room might be using Sage at the same time.
+        if satelliteId is None and deviceId is None:
+            satelliteId = activeAssistEntityId
+
+        with self.CacheLock:
+            assistantDeviceContext = self._FindAssistDeviceContext(satelliteId, deviceId)
 
         # Always return the context, even if it's None, so that the model can always expect it.
         # Use a naming format that matches the names in the home context and states list.
@@ -996,6 +984,31 @@ class HomeContext(IHomeContext):
                 "floor_id" : assistantDeviceContext.FloorId if assistantDeviceContext is not None else "None",
             }
         }
+
+
+    # Called with CacheLock held so the satellite locations and the device tree come from the same registry update.
+    def _FindAssistDeviceContext(self, satelliteId:Optional[str], deviceId:Optional[str]) -> Optional[AssistantDeviceContext]:
+        # The satellite entity ID tells us exactly which assistant heard the request.
+        deviceSatellites:List[AssistantDeviceContext] = []
+        for satellite in self.AssistantDeviceContexts:
+            if satellite.EntityId == satelliteId:
+                return satellite
+            if deviceId and satellite.DeviceId == deviceId:
+                deviceSatellites.append(satellite)
+
+        # Some clients only send a device ID. If that device has a single satellite, we know which one it was.
+        if len(deviceSatellites) == 1:
+            return deviceSatellites[0]
+
+        # A tablet running the Companion app might have no satellite entity, and a device with several satellites
+        # doesn't tell us which one was used. In either case, we can still use the device's own area and floor.
+        if deviceId and self.FullDeviceAndEntityTree is not None:
+            for floor in self.FullDeviceAndEntityTree:
+                for area in floor.get("areas", []):
+                    for device in area.get("devices", []):
+                        if device.get("id", None) == deviceId:
+                            return AssistantDeviceContext("None", deviceId, area.get("area_id", None), floor.get("floor_id", None))
+        return None
 
 
 class HomeContextQueryResult:

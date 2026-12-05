@@ -134,7 +134,7 @@ class IHomeContext(ABC):
 
     # Gets the current states and live context for Sage as compressed bytes.
     @abstractmethod
-    def GetStatesAndLiveContext(self) -> Tuple[Optional["CompressionResult"], Optional["CompressionResult"]]:
+    def GetStatesAndLiveContext(self, satelliteId:Optional[str]=None, deviceId:Optional[str]=None) -> Tuple[Optional["CompressionResult"], Optional["CompressionResult"]]:
         pass
 
     # Gets the full device and entity tree stored in our cache.
@@ -143,7 +143,7 @@ class IHomeContext(ABC):
     def GetFullDeviceAndEntityTree(self, forceRefresh: bool, includeStates:bool=False, includeLabels:bool=False, domainsFilter:Optional[List[str]]=None) -> Tuple[Optional[List[Dict[str, Any]]], Optional[List[Dict[str, Any]]], Optional[List[Dict[str, Any]]]]:
         pass
 
-    # Looks up a full entity dict by its entity ID, or None if not found.
+    # Looks up an entity in the cache. Only forceRefresh waits for a registry refresh.
     @abstractmethod
     def GetEntityById(self, entityId: str, forceRefresh:bool=False) -> Optional[Dict[str, Any]]:
         pass

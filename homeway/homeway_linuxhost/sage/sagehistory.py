@@ -1,18 +1,17 @@
 import time
 import logging
 import threading
-from typing import Dict, List
+from typing import Dict, List, Optional
 
-# A class to track and manage the chat history, since we can't get it from the context.
+# Keeps the chat history for the whole home so the user can continue talking to Sage on another device.
+# When HA sends us a conversation ID we keep it on the messages that came from that conversation.
 class SageHistory:
 
     # The max number of history items to keep.
     c_MaxHistoryItems = 25
 
-    # The max age of a history item in seconds.
-    # This is a tricky value, because we don't know if the user closed and opened a new chat.
-    # So we keep track of the last time we got a message, and if it's been too long, we clear the history.
-    # For now we defer to being too long over too short, since the context won't effect new questions much.
+    # The max time we keep the history after the last message.
+    # We give the user time to move between rooms and pick up where they left off.
     c_MaxTimeBetweenMessagesSec = 60 * 60
 
     def __init__(self, logger:logging.Logger):
@@ -23,15 +22,15 @@ class SageHistory:
 
 
     # Sets text the user input.
-    def AddUserText(self, text:str) -> None:
+    def AddUserText(self, text:str, conversationId:Optional[str]=None) -> None:
         self.Logger.debug(f"Homeway Sage - User Text - {text}")
-        self._AddItem("User", text)
+        self._AddItem("User", text, conversationId)
 
 
     # Sets text the assistant output.
-    def AddAssistantText(self, text:str) -> None:
+    def AddAssistantText(self, text:str, conversationId:Optional[str]=None) -> None:
         self.Logger.debug(f"Homeway Sage - Assistant Text - {text}")
-        self._AddItem("Assistant", text)
+        self._AddItem("Assistant", text, conversationId)
 
 
     # Returns the history as a json object.
@@ -40,16 +39,20 @@ class SageHistory:
             # The format of this json object must be kept in sync with the server.
             self.Logger.debug(f"Homeway Sage - Building chat history of {len(self.History)} messages.")
             messages:List[Dict[str, str]] = []
-            for x in self.History:
-                messages.append({
-                    "Type": x.Type,
-                    "Text": x.Text
-                })
+            for item in self.History:
+                message:Dict[str, str] = {
+                    "Type": item.Type,
+                    "Text": item.Text
+                }
+                # Some clients don't send an ID. Keep the original message format for those turns.
+                if item.ConversationId is not None:
+                    message["ConversationId"] = item.ConversationId
+                messages.append(message)
             return messages
 
 
     # Adds a history item.
-    def _AddItem(self, msgType:str, text:str) -> None:
+    def _AddItem(self, msgType:str, text:str, conversationId:Optional[str]) -> None:
         # Validate the value.
         if msgType != "User" and msgType != "Assistant":
             self.Logger.error(f"Homeway Sage - Unknown message type - {msgType}")
@@ -59,8 +62,7 @@ class SageHistory:
             return
 
         with self.Lock:
-            # Since we don't get a notification when a new chat has been started, we don't know if the user is
-            # doing a new chat or continuing an old one. So we need to clear the history if it's been too long.
+            # Once the home has been quiet for a while, start the next request with fresh history.
             currentTimeSec = time.time()
             if len(self.History) > 0 and currentTimeSec - self.LastMessageReceivedTimeSec > self.c_MaxTimeBetweenMessagesSec:
                 self.Logger.debug("Homeway Sage - Clearing history due to stale time.")
@@ -70,7 +72,7 @@ class SageHistory:
             self.LastMessageReceivedTimeSec = currentTimeSec
 
             # Add it
-            self.History.append(SageHistoryItem(msgType, text))
+            self.History.append(SageHistoryItem(msgType, text, conversationId))
 
             # Check the max history items.
             if len(self.History) > self.c_MaxHistoryItems:
@@ -79,6 +81,7 @@ class SageHistory:
 
 # Keeps track of a single history item.
 class SageHistoryItem:
-    def __init__(self, msgType:str, text:str):
+    def __init__(self, msgType:str, text:str, conversationId:Optional[str]=None):
         self.Type = msgType
         self.Text = text
+        self.ConversationId = conversationId

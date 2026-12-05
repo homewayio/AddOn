@@ -1,13 +1,10 @@
 import time
 import json
 import logging
-import threading
-import asyncio
 from typing import Optional, Any, Dict
-import aiohttp
 
 from wyoming.asr import Transcript, Transcribe
-from wyoming.tts import SynthesizeStopped, Synthesize
+from wyoming.tts import Synthesize, SynthesizeStart, SynthesizeChunk, SynthesizeStop, SynthesizeStopped
 from wyoming.error import Error
 from wyoming.event import Event
 from wyoming.handle import Handled
@@ -15,37 +12,31 @@ from wyoming.server import AsyncEventHandler
 from wyoming.audio import AudioChunk, AudioStart, AudioStop
 from wyoming.info import Describe, AsrModel, AsrProgram, Attribution, Info, TtsProgram, TtsVoice, IntentProgram, IntentModel
 
-from homeway.sentry import Sentry
-
 from ..util import Util
 from ..ha.homecontext import HomeContext
 
 from .fabric import Fabric
+from .sagecatalog import SageCatalog
 from .sagehistory import SageHistory
 from .sagelanguage import SageLanguage
-from .fibermanager import FiberManager, SpeakDataResponse
+from .fibermanager import FiberManager, SageServiceError, SpeakDataResponse
 from .sagetranscribehandler import SageTranscribeHandler
 from .interfaces import ISageHandler
 
 
 class SageHandler(AsyncEventHandler, ISageHandler):
 
-    # This is the max length of any string we will process, be it for transcribing, synthesizing, or anything else.
-    # This is more of a sanity check, the server will enforce it's own limits.
-    c_MaxStringLength = 500
-
-    # Cache the describe info because it doesn't change often and it's sometimes requested many times rapidly.
-    # Sometimes the describe event is called before an action for some reason and is blocking, so the cache helps there as well.
-    # Since this hardly ever changes, there's no reason to update it often. It will update when the addon restarts.
-    c_InfoEventMaxCacheTimeSec = 60 * 60 * 24 * 3
-    s_InfoEvent:Optional[Info] = None
-    s_InfoEventTime:float = 0.0
-    s_InfoEventLock = threading.Lock()
+    # These need to stay in sync with Chat.MaxChatTextLength and Core.MaxSpeakCharCount on the service.
+    # We can speak a longer answer than we can send back to chat on the next request.
+    c_MaxChatMessageLength = 2000
+    c_MaxSpeakTextLength = 4000
+    # HA normally sends a short ID. If we get something unexpected, we can still handle the message without it.
+    c_MaxConversationIdLength = 128
 
 
     # Note this handler is created for each new request flow, like for a full Listen session.
     def __init__(self, logger:logging.Logger, fabric:Fabric, fiberManger:FiberManager, homeContext:HomeContext,
-                   sageHistory:SageHistory, sageLanguage:SageLanguage, sagePrefix:Optional[str], devLocalHomewayServerAddress:Optional[str],
+                   sageHistory:SageHistory, sageLanguage:SageLanguage, catalog:SageCatalog,
                    *args:Any, **kwargs:Any) -> None:
         super().__init__(*args, **kwargs)
         self.Logger = logger
@@ -53,9 +44,8 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         self.FiberManager = fiberManger
         self.HomeContext = homeContext
         self.SageHistory = sageHistory
-        self.SagePrefix = sagePrefix
         self.SageLanguage = sageLanguage
-        self.DevLocalHomewayServerAddress = devLocalHomewayServerAddress
+        self.Catalog = catalog
 
         # This is created when the first audio stream starts and is reset when the stream ends.
         # It handles holding the context of the incoming audio stream for transcribing.
@@ -65,6 +55,11 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         # This can be None if no language is sent.
         self.TranscribeLanguage:Optional[str] = None
 
+        # HA sends the voice once at the start of a streamed TTS request. Keep it until we get
+        # the stop event, even if we've already received the full text and sent the audio.
+        self.SynthesizeVoice:Optional[Dict[str, Any]] = None
+        self.SynthesizeText:Optional[str] = None
+
 
     # Logs and error and writes an error message back to the client.
     async def WriteError(self, text:str, code:Optional[str]=None) -> None:
@@ -73,6 +68,13 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         # Calling stop actually makes HA realize the error happened. Otherwise it will keep spinning,
         # even if we return False from handle_event which should disconnect, but it doesn't.
         await self.stop()
+
+
+    # HA can close the connection while it's still sending audio. Give the listen handler a chance
+    # to clean up its stream, since in that case we won't get an AudioStop event.
+    async def disconnect(self) -> None:
+        if self.SageTranscribeHandler is not None:
+            self.SageTranscribeHandler.Abort()
 
 
     # The main event handler for all wyoming events.
@@ -86,8 +88,8 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         # This is sent before the audio stream, the only thing we need from it is the language.
         if Transcribe.is_type(event.type):
             transcribe = Transcribe.from_event(event)
-            if transcribe.language is not None:
-                self.TranscribeLanguage = transcribe.language
+            # An empty language is valid. In that case we want the service to auto-detect it for this recording.
+            self.TranscribeLanguage = transcribe.language
             # Kick the language refresh so it's ready for chat and TTS.
             self.SageLanguage.Refresh()
             return True
@@ -111,8 +113,8 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         if Transcript.is_type(event.type):
             transcript = Transcript.from_event(event)
 
-            # Add the user text to the history, making it the most recent message.
-            newMsg = self._EnforceMaxStringLength(transcript.text)
+            # Make sure the user's message will fit when we send the history to the service.
+            newMsg = self._EnforceMaxStringLength(transcript.text, SageHandler.c_MaxChatMessageLength)
             self.Logger.debug(f"Sage - Transcript Start - {newMsg}")
 
             # Ensure the message exists and isn't just white space.
@@ -121,114 +123,107 @@ class SageHandler(AsyncEventHandler, ISageHandler):
                 await self.write_event(Handled("").event())
                 return True
 
-            # Add the user message to the transcript.
-            self.SageHistory.AddUserText(newMsg)
+            # If the user starts talking in the kitchen and then walks to another room, we still want Sage
+            # to remember what they just asked. Keep one history and tag both messages with HA's ID if we have it.
+            context = transcript.context
+            if not isinstance(context, dict):
+                context = {}
+            conversationId = context.get("conversation_id", None)
+            if not isinstance(conversationId, str) or len(conversationId) > SageHandler.c_MaxConversationIdLength or Util.IsStrNullOrWhitespace(conversationId):
+                conversationId = None
+            self.SageHistory.AddUserText(newMsg, conversationId)
 
             # Build the request.
             request = {
-                # These is the history of this conversation.
                 "Messages" : self.SageHistory.GetHistoryMessagesJsonObj(),
             }
             requestJsonStr = json.dumps(request)
 
             # Get the home context, which is all of the entities and their relationships.
-            # Also get the current state of all entities exposed.
             homeContext = self.HomeContext.GetSageHomeContext()
-            states, liveContext = self.HomeContext.GetStatesAndLiveContext()
 
-            # Try to get the conversation language from SageLanguage.
-            # Same as with TTS, the event doesn't have the language, so we have to get it ourselves.
-            languageCode:Optional[str] = self.SageLanguage.GetConversationLanguage()
+            # Get the current states and the room the request came from. Older HA clients don't send
+            # these IDs, so HomeContext will look for an active satellite in the states for those clients.
+            satelliteId = context.get("satellite_id", None)
+            deviceId = context.get("device_id", None)
+            states, liveContext = self.HomeContext.GetStatesAndLiveContext(satelliteId, deviceId)
+
+            # Use the language for this request if HA sent it. This matters if the user has two
+            # assistants set up with different languages, since the cached pipeline language can be for either one.
+            languageCode = transcript.language
+            if not isinstance(languageCode, str) or Util.IsStrNullOrWhitespace(languageCode):
+                languageCode = self.SageLanguage.GetConversationLanguage()
 
             # Make the request.
             start = time.time()
-            responseText = await self.FiberManager.Chat(requestJsonStr, homeContext, states, liveContext, languageCode)
+            try:
+                responseText = await self.FiberManager.Chat(requestJsonStr, homeContext, states, liveContext, languageCode)
+            except SageServiceError as e:
+                await self.WriteError(str(e))
+                return False
 
             # Check the result
             if responseText is None:
-                await self.WriteError("Homeway Sage failed to transcribe the text.")
-                return True
+                await self.WriteError("Homeway Sage failed to answer the request.")
+                return False
 
-            # Ensure the response text is not too long.
-            responseText = self._EnforceMaxStringLength(responseText)
-
-            # Add the assistant text to the history.
+            # Keep as much of the answer as HA can speak. Only the copy that goes into the next chat
+            # request needs to fit the smaller history limit.
+            responseText = self._EnforceMaxStringLength(responseText, SageHandler.c_MaxSpeakTextLength)
             self.Logger.debug(f"Sage - Transcript End - Time: {time.time() - start} - {newMsg} -> {responseText} -")
-            self.SageHistory.AddAssistantText(responseText)
+            historyText = self._EnforceMaxStringLength(responseText, SageHandler.c_MaxChatMessageLength)
+            self.SageHistory.AddAssistantText(historyText, conversationId)
 
             # Send the response back to the client.
             await self.write_event(Handled(responseText).event())
             return True
 
-        # Fired when the client wants to synthesize a voice for the given text.
+        if SynthesizeStart.is_type(event.type):
+            self.SynthesizeVoice = event.data.get("voice") or {}
+            self.SynthesizeText = ""
+            return True
+
+        if SynthesizeChunk.is_type(event.type):
+            if self.SynthesizeText is not None:
+                # The service takes the whole reply in one Speak request. Only keep as much text
+                # as we can send, even if HA keeps sending us chunks for a long announcement.
+                chunk = SynthesizeChunk.from_event(event).text
+                if not self.SynthesizeText:
+                    chunk = chunk.lstrip()
+                remaining = SageHandler.c_MaxSpeakTextLength - len(self.SynthesizeText)
+                self.SynthesizeText += chunk[:remaining]
+            return True
+
         if Synthesize.is_type(event.type):
-            transcript = Synthesize.from_event(event)
-
-            # Get the user chosen voice name
-            voiceName:Optional[str] = None
-            if transcript.voice is not None:
-                voiceName = transcript.voice.name
-
-            # Get the TTS language from SageLanguage if possible.
-            # For some reason the STT events have the language, but the TTS don't.
-            languageCode:Optional[str] = self.SageLanguage.GetTtsLanguage()
-
-            # Ensure all of the text is joined on one line.
-            text = " ".join(transcript.text.strip().splitlines())
-            text = self._EnforceMaxStringLength(text)
-
-            # Since the Sage Fabric supports streaming, the Synthesize result will some times come back in chunks.
-            # We will get multiple callbacks on the streamingDataReceivedCallback function, each with a chunk.
-            class SynthContext:
-                IsFirstChunk:bool = True
-                ChunkCount:int = 0
-                TotalBytes:int = 0
-            synthContext:SynthContext = SynthContext()
-            async def streamingDataReceivedCallback(response:SpeakDataResponse) -> bool:
-                # To end the stream, the last message will have the isDone flag set and might include a buffer or it might not.
-                # So if we get an empty buffer, we know the stream ended.
-                if len(response.Bytes) == 0:
-                    if response.IsFinalDataChunk is False:
-                        self.Logger.warning("Sage - Synthesize - Got empty buffer but not final chunk.")
-                    # Return true to keep going or indicate we ended successfully.
+            # HA sends the full text after the chunks for backwards compatibility. We can start
+            # speaking it right now. Clear the saved text so the stop event won't speak it again.
+            text = event.data["text"]
+            voiceData = event.data.get("voice") or {}
+            if self.SynthesizeVoice is not None:
+                if self.SynthesizeText is None:
                     return True
+                self.SynthesizeText = None
+                return await self._Speak(text, self.SynthesizeVoice or voiceData)
 
-                # If this is the first chunk, we need to send the audio start event.
-                # But, even though we stream the audio, HA won't process it until the AudioEnd event is sent.
-                # In version 2025.8 of HA they updated the logic to allow us to send a AudioStart -> AudioChunk -> AudioEnd for each streamed response, which then let the audio play instantly.
-                # But that breaks older version of HA, and we can't version check right now, so we don't do it.
-                # TODO - Add logic to version check HA and do the better logic if possible.
-                # We can confirm this by looking at the code: https://github.com/home-assistant/core/blob/dev/homeassistant/components/wyoming/tts.py
-                if synthContext.IsFirstChunk:
-                    synthContext.IsFirstChunk = False
-                    await self.write_event(AudioStart(rate=response.SampleRate, width=response.BytesPerSample, channels=response.Channels).event())
-
-                # Now write the audio chunk.
-                await self.write_event(AudioChunk(audio=response.Bytes.ForceAsBytes(), rate=response.SampleRate, width=response.BytesPerSample, channels=response.Channels).event())
-                synthContext.ChunkCount += 1
-                synthContext.TotalBytes += len(response.Bytes)
-
-                # Return true to keep going.
-                return True
-
-            self.Logger.debug(f"Sage - Synthesize Start - {text}")
-            start = time.time()
-            result = await self.FiberManager.Speak(text, voiceName, languageCode, streamingDataReceivedCallback)
-            self.Logger.debug(f"Sage Synthesize End - {text} - voice: {voiceName} - time: {time.time() - start} - chunks: {synthContext.ChunkCount} - bytes: {synthContext.TotalBytes}")
-
-            # If we wrote anything, we need to send the audio stop event.
-            if synthContext.IsFirstChunk is False:
-                await self.write_event(AudioStop().event())
-
-            # This shouldn't be required, since we aren't supporting streaming, but HA's impl seems to be broken and needs this to end the audio stream.
-            # This bug was added in HA 2025.8
+            # Older clients send just this one event for the whole request.
+            if not await self._Speak(text, voiceData):
+                return False
             await self.write_event(SynthesizeStopped().event())
+            return True
 
-            # If the result is false, we failed to synthesize the text.
-            if result is False:
-                await self.WriteError("Homeway Sage failed to synthesize the text.")
+        if SynthesizeStop.is_type(event.type):
+            if self.SynthesizeVoice is None:
+                return True
+            voiceData = self.SynthesizeVoice
+            self.SynthesizeVoice = None
 
-            # Always return true to stay connected.
+            # If the client only sent chunks, we have the full text now.
+            if self.SynthesizeText is not None:
+                text = self.SynthesizeText
+                self.SynthesizeText = None
+                if not await self._Speak(text, voiceData):
+                    return False
+            await self.write_event(SynthesizeStopped().event())
             return True
 
         # For all other events, return True.
@@ -236,104 +231,92 @@ class SageHandler(AsyncEventHandler, ISageHandler):
         return True
 
 
-    # Ensures the text is not too long.
-    def _EnforceMaxStringLength(self, text:str) -> str:
-        if len(text) < SageHandler.c_MaxStringLength:
-            return text
-        self.Logger.warning(f"Sage - User input text too long, truncating. Length: {len(text)}")
-        return text[:SageHandler.c_MaxStringLength]
+    # Makes one service request for the reply and sends the audio to HA as it comes back.
+    async def _Speak(self, text:str, voiceData:Dict[str, Any]) -> bool:
+        # Wyoming 1.8 drops the language when it parses a voice with a name. Use the original
+        # voice data so we can honor both on older Python installs as well.
+        voiceName = voiceData.get("name")
+        languageCode = voiceData.get("language")
+        if not isinstance(languageCode, str) or Util.IsStrNullOrWhitespace(languageCode):
+            # HA usually gives us just the voice name, so look up the language from its pipeline.
+            languageCode = self.SageLanguage.GetTtsLanguage(voiceName)
 
+        # Ensure all of the text is joined on one line.
+        text = " ".join(text.strip().splitlines())
+        text = self._EnforceMaxStringLength(text, SageHandler.c_MaxSpeakTextLength)
 
-    # Queries the service for the models and details we current have to offer.
-    async def _HandleDescribe(self) -> bool:
-
-        # Since the discovery command is called rapidly sometimes, we will cache the info event for a few seconds.
-        try:
-            info:Optional[Info] = None
-            with SageHandler.s_InfoEventLock:
-                if SageHandler.s_InfoEvent is not None and time.time() - SageHandler.s_InfoEventTime < SageHandler.c_InfoEventMaxCacheTimeSec:
-                    info = SageHandler.s_InfoEvent
-
-            if info is not None:
-                self.Logger.debug("Returning a cached info event for Discovery.")
-                await self._CacheAndWriteInfoEvent(info, False)
+        class SynthContext:
+            ChunkCount:int = 0
+            TotalBytes:int = 0
+        synthContext = SynthContext()
+        async def streamingDataReceivedCallback(response:SpeakDataResponse) -> bool:
+            # The last message from the service can have audio in it or it can just be the close.
+            if len(response.Bytes) == 0:
+                if response.IsFinalDataChunk is False:
+                    self.Logger.warning("Sage - Synthesize - Got empty buffer but not final chunk.")
                 return True
-        except Exception as e:
-            Sentry.OnException("Sage - _HandleDescribe failed to write the cached info object, we will try for a new info object.", e)
 
-        # Note for some reason the name of the AsrProgram is what will show up in the discovery for users.
-        # Get the current programs / models / voices from the service.
+            # HA uses the first AudioStart to build the WAV header, then passes each AudioChunk
+            # straight through to the player. We only need one header for the whole reply.
+            if synthContext.ChunkCount == 0:
+                await self.write_event(AudioStart(rate=response.SampleRate, width=response.BytesPerSample, channels=response.Channels).event())
+            await self.write_event(AudioChunk(audio=response.Bytes.ForceAsBytes(), rate=response.SampleRate, width=response.BytesPerSample, channels=response.Channels).event())
+            synthContext.ChunkCount += 1
+            synthContext.TotalBytes += len(response.Bytes)
+            return True
+
+        self.Logger.debug(f"Sage - Synthesize Start - {text}")
+        start = time.time()
         try:
-            # Get the correct URL
-            url = "https://homeway.io/api/sage/getmodels"
-            if self.DevLocalHomewayServerAddress is not None:
-                url = f"http://{self.DevLocalHomewayServerAddress}/api/sage/getmodels"
+            result = await self.FiberManager.Speak(text, voiceName, languageCode, streamingDataReceivedCallback)
+        except SageServiceError as e:
+            await self.WriteError(str(e))
+            return False
+        self.Logger.debug(f"Sage Synthesize End - {text} - voice: {voiceName} - time: {time.time() - start} - chunks: {synthContext.ChunkCount} - bytes: {synthContext.TotalBytes}")
 
-            # Since this is important, we have some retry logic.
-            # We have to explicitly set the headers because the lib will advertise it can handle gzip, deflate, and zstd, but zstd
-            # wont work on arm.
-            attempt = 0
-            async with aiohttp.ClientSession(headers={"Accept-Encoding": "gzip, deflate"}) as session:
-                while True:
-                    attempt += 1
-                    serviceInfo:Optional[Info] = None
-                    try:
-                        self.Logger.debug(f"Sage - Starting Info Service Request - {url}")
-                        # Perform the async GET request with a timeout of 10 seconds.
-                        async with session.get(url, timeout=10) as response:
-                            if response.status == 200:
-                                data = await response.json()
-                                serviceInfo = self._BuildInfoEvent(data)
-                                if serviceInfo is None:
-                                    raise Exception("Failed to build info event.")
-                            else:
-                                self.Logger.warning(f"Sage - Failed to get models from service. Attempt: {attempt} - {response.status}")
-                    except Exception as e:
-                        self.Logger.warning(f"Sage - Failed to get models from service. Attempt: {attempt} - {e}")
+        # If the service failed after sending some audio, HA needs the error before either stop
+        # event or it can treat that partial reply as complete.
+        if not result or synthContext.ChunkCount == 0:
+            await self.WriteError("Homeway Sage failed to synthesize the text.")
+            return False
+        await self.write_event(AudioStop().event())
+        return True
 
-                    # If we got valid serviceInfo, try to process it.
-                    if serviceInfo is not None:
-                        self.Logger.debug("Sage - Service request successful, sending to Wyoming protocol.")
-                        try:
-                            await self._CacheAndWriteInfoEvent(serviceInfo)
-                            # Success, exit the function.
-                            return True
-                        except Exception as e:
-                            self.Logger.warning(f"Sage - Failed to send info to wyoming protocol. Attempt: {attempt} - {e}")
 
-                    # After 3 attempts, raise an exception.
-                    if attempt > 3:
-                        raise Exception("Failed to get models from service after 3 attempts.")
+    # The service checks the length of a C# string in UTF-16 code units. Most characters count as
+    # one, but things like emoji count as two. Use the same limit here so the service gets the text we expect.
+    def _EnforceMaxStringLength(self, text:str, maxLength:int) -> str:
+        # Most voice commands are short enough that we can skip encoding them entirely.
+        if len(text) <= maxLength // 2:
+            return text
 
-                    # Wait 5 seconds before retrying.
-                    await asyncio.sleep(5)
+        # For a long announcement we only need to encode the part we might actually send.
+        maxByteLength = maxLength * 2
+        textBytes = text[:maxLength].encode("utf-16-le", errors="surrogatepass")
+        if len(text) <= maxLength and len(textBytes) <= maxByteLength:
+            return text
 
-        except Exception as e:
-            Sentry.OnException("Sage - Failed get info from service.", e)
+        # If the limit falls in the middle of an emoji, drop that last partial character.
+        self.Logger.warning(f"Sage - Truncating text to {maxLength} UTF-16 code units.")
+        return textBytes[:maxByteLength].decode("utf-16-le", errors="ignore")
+
+
+    # HA sends Describe to find out which models and voices we have. The catalog is shared across
+    # connections, so if we already have a good response we can send it while the catalog refreshes.
+    async def _HandleDescribe(self) -> bool:
+        event = await self.Catalog.GetInfoEvent()
+        if event is None:
             await self.WriteError("Homeway Sage failed to get the models info from the service.")
             return False
+        await self.write_event(event)
+        return True
 
 
-    # Writes the info event back to the client.
-    async def _CacheAndWriteInfoEvent(self, info:Info, cache:bool=True) -> None:
-        # Write it
-        await self.write_event(info.event())
-
-        if cache:
-            # After we successfully write the info event, we will cache it.
-            with SageHandler.s_InfoEventLock:
-                SageHandler.s_InfoEvent = info
-                SageHandler.s_InfoEventTime = time.time()
-
-
-    # Handles the service info and writes the event back to the client.
-    # This must write the info event or throw, so it will retry the process.
-    def _BuildInfoEvent(self, response:Dict[str, Any]) -> Info:
-
-        # This is a list of languages we support.
-        # We keep them here on the client side so they don't have to be sent every time.
-        # Most of our models are multi-lingual, so most of all of these work with any given voice or model.
-        # For anything that isn't supported, the server will map it on demand.
+    # Builds the Wyoming Info object from the model list we got from the Homeway service.
+    @staticmethod
+    def BuildInfoEvent(response:Dict[str, Any], sagePrefix:Optional[str], logger:logging.Logger) -> Info:
+        # Older services left Languages out of discovery. Keep their original list as a fallback.
+        # An empty list from the service is intentional, since HA treats it as unrestricted for chat.
         sageLanguages = ["af-ZA", "am-ET", "ar-AE","ar-BH","ar-DZ","ar-EG","ar-IL","ar-IQ","ar-JO","ar-KW","ar-LB","ar-MA","ar-MR","ar-OM","ar-PS","ar-QA","ar-SA","ar-SY","ar-TN","ar-YE","az-AZ","bg-BG","bn-BD","bn-IN","bs-BA","ca-ES","cmn-Hans-CN","cmn-Hans-HK","cmn-Hant-TW","cs-CZ","da-DK","de-AT","de-CH","de-DE","el-GR","en-AU","en-CA","en-GB","en-GH","en-HK","en-IE","en-IN","en-KE","en-NG","en-NZ","en-PH","en-PK","en-SG","en-TZ","en-US","en-ZA","es-AR","es-BO","es-CL","es-CO","es-CR","es-DO","es-EC","es-ES","es-GT","es-HN","es-MX","es-NI","es-PA","es-PE","es-PR","es-PY","es-SV","es-US","es-UY","es-VE","et-EE","eu-ES","fa-IR","fi-FI","fil-PH","fr-BE","fr-CA","fr-CH","fr-FR","gl-ES","gu-IN","hi-IN","hr-HR","hu-HU","hy-AM","id-ID","is-IS","it-CH","it-IT","iw-IL","ja-JP","jv-ID","ka-GE","kk-KZ","km-KH","kn-IN","ko-KR","lo-LA","lt-LT","lv-LV","mk-MK","ml-IN","mn-MN","mr-IN","ms-MY","my-MM","ne-NP","nl-BE","nl-NL","no-NO","pa-Guru-IN","pl-PL","pt-BR","pt-PT","ro-RO","ru-RU","si-LK","sk-SK","sl-SI","sq-AL","sr-RS","su-ID","sv-SE","sw-KE","sw-TZ","ta-IN","ta-LK","ta-MY","ta-SG","te-IN","th-TH","tr-TR","uk-UA","ur-IN","ur-PK","uz-UZ","vi-VN","yue-Hant-HK","zu-ZA",]
 
         def getOrThrow(d:Dict[str, Any], key:str, expectedType:type, defaultValue:Optional[Any]=None) -> Any:
@@ -351,9 +334,9 @@ class SageHandler(AsyncEventHandler, ISageHandler):
             return Attribution(getOrThrow(a, "Name", str), getOrThrow(a, "Url", str))
 
         def addSagePrefixIfNeeded(s:str) -> str:
-            if self.SagePrefix is None:
+            if sagePrefix is None:
                 return s
-            return f"{self.SagePrefix} - {s}"
+            return f"{sagePrefix} - {s}"
 
         # Parse the response.
         result = getOrThrow(response, "Result", dict)
@@ -417,6 +400,8 @@ class SageHandler(AsyncEventHandler, ISageHandler):
                 version=getOrThrow(p, "Version", str),
                 attribution=getAttribution(p),
                 installed=True,
+                # This tells HA to read audio as we send it. Without it HA buffers the whole WAV.
+                supports_synthesize_streaming=True,
                 voices=[],
             )
             info.tts.append(program)
@@ -432,5 +417,5 @@ class SageHandler(AsyncEventHandler, ISageHandler):
                 voiceCount += 1
                 program.voices.append(voice)
 
-        self.Logger.info("Sage Info built. Voices: " + str(voiceCount))
+        logger.info("Sage Info built. Voices: " + str(voiceCount))
         return info
