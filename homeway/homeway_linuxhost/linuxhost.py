@@ -22,6 +22,7 @@ from .webrequestresponsehandler import WebRequestResponseHandler
 from .ha.configmanager import ConfigManager
 from .ha.webrtcmanager import WebRtcManager
 from .ha.connection import Connection
+from .ha.options import Options
 from .ha.eventhandler import EventHandler
 from .ha.serverinfo import ServerInfo
 from .ha.serverdiscovery import ServerDiscovery
@@ -163,7 +164,7 @@ class LinuxHost(IStateChangeHandler):
             WebRequestResponseHandler.Init(self.Logger)
 
             # Setup the HA state change handler
-            self.HaEventHandler = EventHandler(self.Logger, pluginId, devLocalHomewayServerAddress)
+            self.HaEventHandler = EventHandler(self.Logger, pluginId, devLocalHomewayServerAddress, storageDir)
 
             # Setup the HA connection object
             haConnection = Connection(self.Logger, self.HaEventHandler)
@@ -187,7 +188,17 @@ class LinuxHost(IStateChangeHandler):
 
             # Setup the sage sub system, it won't be started until the primary connection is established.
             sagePrefix = self.Config.GetStr(Config.SageSection, Config.SagePrefixStringKey, None)
-            self.Sage = SageHost(self.Logger, pluginVersionStr, homeContext, haConnection, sagePrefix, devLocalHomewayServerAddress)
+            sagePort = self.Config.GetIntIfInRange(Config.SageSection, Config.SagePortKey, SageHost.c_ServerPort, 1024, 65535)
+            portOverride = Options.GetOption(Options.SagePort)
+            if portOverride is not None:
+                try:
+                    override = int(portOverride)
+                    if not 1024 <= override <= 65535:
+                        raise ValueError()
+                    sagePort = override
+                except ValueError:
+                    self.Logger.warning("Invalid Sage port in add-on options. Using port %s.", sagePort)
+            self.Sage = SageHost(self.Logger, pluginVersionStr, homeContext, haConnection, sagePrefix, devLocalHomewayServerAddress, sagePort)
 
             # Now start the main runner!
             pluginConnectUrl = HostCommon.GetPluginConnectionUrl()

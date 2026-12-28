@@ -43,6 +43,7 @@ class WebStreamWsHelper(IWebStreamHelper):
         self.WebStream = webStream
         self.WebStreamOpenMsg = webStreamOpenMsg
         self.IsClosed = False
+        self._cleanupStarted = False
         self.StateLock = threading.Lock()
         self.OpenedTime = openedTime
         self.Ws:Optional[IWebSocketClient] = None
@@ -88,9 +89,10 @@ class WebStreamWsHelper(IWebStreamHelper):
         # This boolean tracks if a connection attempt was ever successful or not.
         self.SuccessfullyOpenedSocket = False
 
-        # Attempt to connect to the websocket.
-        if self.AttemptConnection() is False:
-            raise Exception("Web stream ws AttemptConnection didn't try to connect?")
+        # Startup may fail before any socket callback can run. Fail only this stream.
+        if not self.AttemptConnection():
+            self.WebStream.SetClosedDueToFailedRequestConnection()
+            self.WebStream.Close()
 
 
     # This function will attempt to connect to the desired websocket.
@@ -127,24 +129,25 @@ class WebStreamWsHelper(IWebStreamHelper):
         # Disable SSLs checks to support locally signed certs.
         ws.SetDisableCertCheck(True)
 
-        # To ensure we never leak a websocket, we need to use this lock.
-        # We need to check the is closed flag and then only set the ws if it's not closed.
+        # Publish before starting the client so its callbacks see the right socket.
+        # Client.Close cancels even a pending start, so neither start nor close
+        # needs to hold the lock used by the callbacks.
         with self.StateLock:
-            if self.IsClosed:
-                # Cleanup and leave
-                try:
-                    ws.Close()
-                except Exception:
-                    pass
-                return False
+            closed = self.IsClosed
+            if not closed:
+                self.Ws = ws
+        if closed:
+            ws.Close()
+            return False
 
-            # We aren't closed, set the websocket and run it.
-            # We have to be careful with this ws, because it needs to be closed to fully shutdown, but we can't use a with statement.
-            self.Ws = ws #pyright:ignore[reportAttributeAccessIssue]
+        try:
             ws.RunAsync()
-
-        # Return true to indicate we are trying to connect again.
-        return True
+            return True
+        except RuntimeError as e:
+            # A failed RunAsync has already cancelled the client. On a retry
+            # the old socket's close callback is stale, so explicitly fail the attempt.
+            Sentry.OnException(self.getLogMsgPrefix()+"failed to start websocket.", e)
+            return False
 
 
     # Called every time we try to connect. If we fail to connect, we will keep calling this until None is returned.
@@ -178,18 +181,17 @@ class WebStreamWsHelper(IWebStreamHelper):
                 if HttpRequest.GetLocalHttpProxyIsHttps():
                     protocol = "wss://"
                 uri = protocol + str(HttpRequest.GetDirectServiceAddress()) + ":" +str(HttpRequest.GetLocalHttpProxyPort()) + path
-            elif self.ConnectionAttempt == 3:
-                # Attempt 3 will be to try to connect with the device IP.
-                # This is needed if the server isn't bound to localhost, but only the public IP. Try the http proxy port.
-                # Since we are using the public IP, it's more likely that the http proxy port will be bound and not firewalled, since the OctoPrint port is usually internal only.
-                protocol = "ws://"
-                if HttpRequest.GetLocalHttpProxyIsHttps():
-                    protocol = "wss://"
-                uri = protocol + LocalIpHelper.TryToGetLocalIpOfConnectionTarget() + ":" + str(HttpRequest.GetLocalHttpProxyPort()) + path
-            elif self.ConnectionAttempt == 4:
-                # Attempt 4 will be to try to connect with the device IP.
-                # This is needed if the server isn't bound to localhost, but only the public IP.
-                uri = "ws://" + LocalIpHelper.TryToGetLocalIpOfConnectionTarget() + ":" + str(HttpRequest.GetDirectServicePort()) + path
+            elif self.ConnectionAttempt in (3, 4):
+                # Both remaining fallbacks need a local address. Discovery may fail
+                # during a network change or if the host is out of descriptors.
+                localIp = LocalIpHelper.TryToGetLocalIpOfConnectionTarget()
+                if not localIp:
+                    return None
+                if self.ConnectionAttempt == 3:
+                    protocol = "wss://" if HttpRequest.GetLocalHttpProxyIsHttps() else "ws://"
+                    uri = protocol + localIp + ":" + str(HttpRequest.GetLocalHttpProxyPort()) + path
+                else:
+                    uri = "ws://" + localIp + ":" + str(HttpRequest.GetDirectServicePort()) + path
             else:
                 # Report the issue and return False to indicate we aren't trying to connect.
                 self.Logger.info(self.getLogMsgPrefix()+" failed to connect to relative path and has nothing else to try.")
@@ -255,44 +257,43 @@ class WebStreamWsHelper(IWebStreamHelper):
     # When close is called, all http operations should be shutdown.
     # IMPORTANT NOTE - This function should not block and must be quick, as it will block the entire main websocket connection.
     def Close(self) -> None:
-        # Don't try to close twice.
-        wsToClose:Optional[IWebSocketClient] = None
         with self.StateLock:
-            # If we are already closed, there's nothing to do.
-            if self.IsClosed is True:
+            if self.IsClosed:
                 return
-            # We will close now, so set the flag.
             self.IsClosed = True
-
-            # We use this lock to protect the websocket and make sure we never open when when we are closed or closing.
-            # We must capture this in the same lock as self.IsClosed
-            wsToClose = self.Ws
 
         # Wake up anything waiting on the websocket to open, since we are now closed it never will.
         self.WsOpenOrClosedEvent.set()
 
+        # A sender blocked on backpressure needs a separate worker to close its
+        # socket. If the device can't start one, the exiting stream thread
+        # still owns cleanup. Never wait for a socket on the shared WebSocket.
+        try:
+            threading.Thread(target=self._CloseTransport, daemon=True).start()
+        except RuntimeError as e:
+            Sentry.OnException(self.getLogMsgPrefix()+"failed to start websocket cleanup worker.", e)
+
+
+    def _CloseTransport(self) -> None:
+        # WebStreamImpl wakes the stream thread before calling Close, so its
+        # finally block can arrive first. Only one thread may own the cleanup.
+        with self.StateLock:
+            if self._cleanupStarted:
+                return
+            self._cleanupStarted = True
+            self.IsClosed = True
+            wsToClose = self.Ws
+        self.WsOpenOrClosedEvent.set()
         self.Logger.info(self.getLogMsgPrefix()+"websocket closed after " +str(time.time() - self.OpenedTime) + " seconds")
-
-        # This close is called by the main websocket thread for the entire connection and thus it can't be blocked or hang.
-        # To ensure that doesn't happen we run the close logic on a separate thread.
-        def closeWorker():
-            self.Logger.debug(self.getLogMsgPrefix()+"starting async websocket close")
-            # The initial connection is created (or at least started) in the constructor, but there's re-attempt logic
-            # that can cause the websocket to be destroyed and re-created. For that reason we need to grab a local ref
-            # and make sure it's not null. If the close fails, just ignore it, since we are shutting down already.
-            if wsToClose is not None:
-                try:
-                    wsToClose.Close()
-                except Exception as _ :
-                    pass
-
-            # Ensure the compressor is cleaned up
+        if wsToClose is not None:
             try:
-                self.CompressionContext.__exit__(None, None, None)
-            except Exception as e:
-                Sentry.OnException("Websocket stream helper failed to clean up the compression context.", e)
-            self.Logger.debug(self.getLogMsgPrefix()+"finished async websocket close")
-        threading.Thread(target=closeWorker, daemon=True).start()
+                wsToClose.Close()
+            except Exception:
+                pass
+        try:
+            self.CompressionContext.__exit__(None, None, None)
+        except Exception as e:
+            Sentry.OnException("Websocket stream helper failed to clean up the compression context.", e)
 
 
     # Called when a new message has arrived for this stream from the server.
@@ -319,7 +320,7 @@ class WebStreamWsHelper(IWebStreamHelper):
         # which will take down the entire Stream. But since it's closed the web stream is already cleaning up.
         # This can happen if the socket closes locally and we sent the message to clean up to the service, but there
         # were already inbound messages on the way.
-        if self.IsWsObjClosed:
+        if self.IsWsObjClosed or self.IsClosed:
             return True
         # Note it's ok for this to be empty. Since DataAsByteArray returns 0 if it doesn't
         # exist, we need to check for it.
@@ -331,7 +332,13 @@ class WebStreamWsHelper(IWebStreamHelper):
         # If the message is compressed, decompress it.
         compressionType = webStreamMsg.DataCompression()
         if compressionType != DataCompression.DataCompression.None_:
-            buffer = Compression.Get().Decompress(self.CompressionContext, buffer, webStreamMsg.OriginalDataSize(), False, compressionType)
+            try:
+                buffer = Compression.Get().Decompress(self.CompressionContext, buffer, webStreamMsg.OriginalDataSize(), False, compressionType)
+            except Exception:
+                # Close may have finished while this message was waiting to use the context.
+                if self.IsClosed:
+                    return True
+                raise
 
         # Get the send type.
         sendType = WebSocketOpCode.CLOSE
@@ -365,14 +372,14 @@ class WebStreamWsHelper(IWebStreamHelper):
         return False
 
 
-    # Called from the dedicated web stream thread, after it's done and just before it's exciting.
-    # This allows anything that should only be accessed by the web stream thread to be cleaned up before the thread exits.
+    # The dedicated stream thread can safely close if the worker hasn't taken over.
     def OnWebStreamThreadExit(self) -> None:
-        # There's nothing to do in this class for this call.
-        pass
+        self._CloseTransport()
 
 
     def onWsData(self, ws:IWebSocketClient, buffer:Buffer, msgType:WebSocketOpCode) -> None:
+        if self.IsClosed:
+            return
         # Only handle callbacks for the current websocket.
         if self.Ws is not None and self.Ws != ws:
             return
@@ -446,6 +453,9 @@ class WebStreamWsHelper(IWebStreamHelper):
             # Send it!
             self.WebStream.SendToStream(buffer, msgStartOffsetBytes, msgSizeBytes)
         except Exception as e:
+            # A close can finish while this callback is waiting to use the compression context.
+            if self.IsClosed:
+                return
             Sentry.OnException(self.getLogMsgPrefix()+ " got an error while trying to forward websocket data to the service.", e)
             self.WebStream.Close()
 

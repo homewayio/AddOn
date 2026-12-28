@@ -55,6 +55,9 @@ class Connection(IHomeAssistantWebSocket):
         # Allows for blocking message send responses.
         self.PendingContextsLock = threading.Lock()
         self.PendingContexts: Dict[int, PendingContexts] = {}
+        # The same socket also carries replies to arbitrary HA WebSocket commands. Only
+        # our two event subscriptions have the event-bus shape EventHandler expects.
+        self.EventSubscriptions: Dict[int, str] = {}
 
         # Callbacks that fire whenever the WS is connected and authed.
         self.OnConnectedCallbacksLock = threading.Lock()
@@ -71,6 +74,14 @@ class Connection(IHomeAssistantWebSocket):
     # since there are some APIs that can only be interacted with via the WS API.
     # Returns the response dict, or None on failure/timeout.
     def SendAndReceiveMsg(self, msg: Dict[str, Any], timeoutSec: float = 10.0) -> Optional[Dict[str, Any]]:
+        # One-shot callers can only consume a result. A subscription would continue
+        # sending events on this shared socket until the next reconnect.
+        command = msg.get("type")
+        if isinstance(command, str):
+            action = command.rsplit("/", 1)[-1]
+            if action == "subscribe" or action.startswith("subscribe_"):
+                self.Logger.warning("Cannot start a subscription with a one-shot Home Assistant request.")
+                return None
         return self.SendMsg(msg, waitForResponse=True, timeoutSec=timeoutSec)
 
 
@@ -146,11 +157,9 @@ class Connection(IHomeAssistantWebSocket):
             self.RestartHa()
             return
 
-        # We need to subscribe to events, so we can fire the required assistant callbacks.
-        # TODO - For now this subs us to everything. We can also be selective of which types we want, which we could
-        # explore in the future.
-        if self.SendMsg({"type": "subscribe_events"}) is None:
-            self.Logger.error(f"{self._getLogTag()} failed to send event subscribe call.")
+        for eventType in ("state_changed", "entity_registry_updated"):
+            if self.SendMsg({"type": "subscribe_events", "event_type": eventType}) is None:
+                self.Logger.error(f"{self._getLogTag()} failed to subscribe to {eventType}.")
 
         # Notify all systems that are waiting for an authenticated connection.
         callbacks:List[Callable[[], None]]
@@ -163,7 +172,9 @@ class Connection(IHomeAssistantWebSocket):
                 Sentry.OnException("HA connected callback exception.", e)
 
         # Finally, update the x-forwarded-for header support state.
-        ServerInfo.DetectXForwardedForHeaderSupportAsync(self.Logger)
+        with self.PendingContextsLock:
+            if self.IsConnected:
+                ServerInfo.DetectXForwardedForHeaderSupportAsync(self.Logger)
 
 
     # Runs the main connection we maintain with Home Assistant.
@@ -173,6 +184,8 @@ class Connection(IHomeAssistantWebSocket):
             with self.PendingContextsLock:
                 self.IsConnected = False
                 self.Ws = None
+                self.EventSubscriptions.clear()
+                ServerInfo.CancelXForwardedForProbe()
                 pendingContexts = list(self.PendingContexts.values())
                 self.PendingContexts.clear()
             for pendingContext in pendingContexts:
@@ -254,10 +267,27 @@ class Connection(IHomeAssistantWebSocket):
                 return
             self.IsConnected = False
             self.Ws = None
+            self.EventSubscriptions.clear()
+            ServerInfo.CancelXForwardedForProbe()
             pendingContexts = list(self.PendingContexts.values())
             self.PendingContexts.clear()
         for pendingContext in pendingContexts:
             pendingContext.Event.set()
+
+
+    def _InvalidMessage(self, ws: IWebSocketClient, msgType: WebSocketOpCode, size: int, offset: Optional[int] = None) -> None:
+        # Never attach a payload or a decoder exception (which retains the input) to telemetry.
+        with self.PendingContextsLock:
+            if ws is not self.Ws:
+                return
+            # A bad event is isolated by the message boundary. During auth or with a
+            # request pending we cannot identify the lost reply, so reconnect and wake waiters.
+            reconnect = not self.IsConnected or bool(self.PendingContexts) or msgType == WebSocketOpCode.CONT
+        Sentry.LogError("Invalid Home Assistant WebSocket message.", {
+            "bytes": size, "offset": offset, "opcode": msgType.value, "ha_version": self.HaVersionString,
+        })
+        if reconnect:
+            ws.Close()
 
 
     def _OnData(self, ws: IWebSocketClient, buffer: Buffer, msgType: WebSocketOpCode) -> None:
@@ -266,8 +296,25 @@ class Connection(IHomeAssistantWebSocket):
             if ws is not self.Ws:
                 return
 
-            jsonStr = buffer.GetBytesLike().decode()
-            jsonObj: Dict[str, Any] = json.loads(jsonStr)
+            # Client delivers only complete messages. Decode after reassembly so UTF-8
+            # characters can straddle frame boundaries.
+            if msgType != WebSocketOpCode.TEXT:
+                self._InvalidMessage(ws, msgType, len(buffer))
+                return
+            raw = buffer.GetBytesLike()
+            try:
+                jsonStr = raw.decode("utf-8")
+                jsonObj: Dict[str, Any] = json.loads(jsonStr)
+            except UnicodeDecodeError as e:
+                self._InvalidMessage(ws, msgType, len(raw), e.start)
+                return
+            except json.JSONDecodeError as e:
+                self._InvalidMessage(ws, msgType, len(raw), len(e.doc[:e.pos].encode("utf-8")))
+                return
+            if not isinstance(jsonObj, dict) or not isinstance(jsonObj.get("type"), str):
+                self._InvalidMessage(ws, msgType, len(raw))
+                return
+            haMessageType = jsonObj["type"]
             if self.Logger.isEnabledFor(logging.DEBUG) and Connection.c_LogWsMessages:
                 jsonFormatted = json.dumps(jsonObj, indent=2)
                 self.Logger.debug(f"{self._getLogTag()} WS Message \r\n{jsonFormatted}\r\n")
@@ -275,7 +322,7 @@ class Connection(IHomeAssistantWebSocket):
             # Before we do anything, make sure we are authed.
             if self.IsConnected is False:
                 # Check if this is the auth response.
-                if "type" in jsonObj and jsonObj["type"] == "auth_ok":
+                if haMessageType == "auth_ok":
                     # Auth success!
                     with self.PendingContextsLock:
                         if ws is not self.Ws:
@@ -285,22 +332,23 @@ class Connection(IHomeAssistantWebSocket):
                     self._OnConnected()
                     return
                 # Check for an auth failed response.
-                if "type" in jsonObj and jsonObj["type"] == "auth_invalid":
+                if haMessageType == "auth_invalid":
                     msg = "unknown"
                     if "message" in jsonObj:
                         msg = jsonObj["message"]
                     self.Logger.error(f"{self._getLogTag()} Auth failed! Message: {msg}")
                     # Home assistant will close the ws, but we will do it as well.
-                    self.Close()
+                    ws.Close()
                     return
 
                 # Otherwise, this should be very first message, which is the auth require message.
+                if haMessageType != "auth_required":
+                    self._InvalidMessage(ws, msgType, len(raw))
+                    return
                 # The version should be in the auth_required message, if so, print it.
-                if "ha_version" in jsonObj:
+                if isinstance(jsonObj.get("ha_version"), str):
                     self.HaVersionString = jsonObj["ha_version"]
                     self.Logger.info(f"{self._getLogTag()} HA version {(self.HaVersionString)}")
-                if "type" not in jsonObj or jsonObj["type"] != "auth_required":
-                    self.Logger.warning(f"{self._getLogTag()} we aren't authed, we are expecting auth_required but didn't get it.")
                 # Return the auth message
                 # https://developers.home-assistant.io/docs/api/websocket/
                 self.SendMsg(
@@ -313,22 +361,19 @@ class Connection(IHomeAssistantWebSocket):
             if "success" in jsonObj and jsonObj["success"] is not True:
                 self.Logger.error(f"{self._getLogTag()} HA returned an error. {jsonStr}")
 
-            haMessageType = jsonObj.get("type", None)
-            if haMessageType is None:
-                self.Logger.error(f"{self._getLogTag()} message without a type field! {json.dumps(jsonObj, indent=2)}")
-                return
-
             if haMessageType == "result":
                 # Check if there's a pending context for this message ID.
                 msgId = jsonObj.get("id", None)
-                if msgId is None:
-                    self.Logger.error(f"{self._getLogTag()} result message without an id field!")
+                if not isinstance(msgId, int) or isinstance(msgId, bool):
+                    self._InvalidMessage(ws, msgType, len(raw))
                 else:
                     # Check if there's a pending context for this message.
                     # It's ok if there's no pending context, since we might have sent a message that we don't care about the response.
                     with self.PendingContextsLock:
                         if ws is not self.Ws:
                             return
+                        if jsonObj.get("success") is not True:
+                            self.EventSubscriptions.pop(msgId, None)
                         if msgId in self.PendingContexts:
                             # If we find a mach, set the response and signal the event.
                             pendingContext = self.PendingContexts[msgId]
@@ -339,15 +384,24 @@ class Connection(IHomeAssistantWebSocket):
 
             # Finally, if the message is a event, invoke the handler.
             elif haMessageType == "event":
+                msgId = jsonObj.get("id")
+                if not isinstance(msgId, int) or isinstance(msgId, bool):
+                    return
+                with self.PendingContextsLock:
+                    if ws is not self.Ws:
+                        return
+                    eventType = self.EventSubscriptions.get(msgId)
+                event: Optional[Dict[str, Any]] = jsonObj.get("event")
+                if eventType is None or not isinstance(event, dict) or event.get("event_type") != eventType:
+                    return
                 try:
-                    event = jsonObj["event"]
                     self.EventHandler.OnEvent(event, self.HaVersionString)
                 except Exception as e:
                     Sentry.OnException("HA Event Handler threw an exception.", e)
 
         except Exception as e:
             Sentry.OnException("ConnectionThread exception.", e)
-            self.Close()
+            ws.Close()
 
 
     # Sends a message to Home Assistant.
@@ -362,40 +416,43 @@ class Connection(IHomeAssistantWebSocket):
     ) -> Optional[Dict[str, Any]]:
         msgId = 0
         pendingContext: Optional[PendingContexts] = None
+        ws: Optional[Client] = None
         try:
-            # Check the connection, capture its websocket, and register the pending
-            # context under the same lock Closed() uses to tear them down. Otherwise a
-            # close between the state check and registration can strand this call until
-            # its full timeout and let its message ID leak into the next websocket.
-            with self.PendingContextsLock:
-                if ignoreConnectionState is False and self.IsConnected is False:
-                    self.Logger.error(f"{self._getLogTag()} message tried to be sent while we weren't authed.")
-                    return None
-                ws = self.Ws
-                if ws is None:
-                    self.Logger.error(f"{self._getLogTag()} message tried to be sent while we weren't connected.")
-                    return None
+            # HA rejects IDs that arrive out of order. Serialize assignment through
+            # enqueue, then release the lock before waiting for a reply.
+            with self.MsgIdLock:
+                # Check the connection, capture its websocket, and register the pending
+                # context under the same lock Closed() uses to tear them down. Otherwise a
+                # close between the state check and registration can strand this call until
+                # its full timeout and let its message ID leak into the next websocket.
+                with self.PendingContextsLock:
+                    if ignoreConnectionState is False and self.IsConnected is False:
+                        self.Logger.error(f"{self._getLogTag()} message tried to be sent while we weren't authed.")
+                        return None
+                    ws = self.Ws
+                    if ws is None:
+                        self.Logger.error(f"{self._getLogTag()} message tried to be sent while we weren't connected.")
+                        return None
 
-                # Add the id field to all messages that are post auth.
-                if self.IsConnected:
-                    with self.MsgIdLock:
+                    # Add the id field to all messages that are post auth.
+                    if self.IsConnected:
                         msgId = self.MsgId
                         msg["id"] = msgId
                         self.MsgId += 1
+                        # A fast HA reply can arrive before Send returns.
+                        if msg.get("type") == "subscribe_events" and not waitForResponse:
+                            self.EventSubscriptions[msgId] = msg["event_type"]
 
-                # Create a pending context.
-                if waitForResponse:
-                    pendingContext = PendingContexts()
-                    self.PendingContexts[msgId] = pendingContext
+                    # Create a pending context.
+                    if waitForResponse:
+                        pendingContext = PendingContexts()
+                        self.PendingContexts[msgId] = pendingContext
 
-            # Dump the message
-            jsonStr = json.dumps(msg)
-            if self.Logger.isEnabledFor(logging.DEBUG) and Connection.c_LogWsMessages:
-                self.Logger.debug(f"{self._getLogTag()} Sending Ws Message {jsonStr}")
-
-            # Since we must encode the data, which will create a copy, we might as well just send the buffer as normal,
-            # without adding the extra space for the header. We can add the header here or in the WS lib, it's the same amount of work.
-            ws.Send(Buffer(jsonStr.encode()), isData=False)
+                # Keep the reply and close handlers free while the send queue drains.
+                jsonStr = json.dumps(msg)
+                if self.Logger.isEnabledFor(logging.DEBUG) and Connection.c_LogWsMessages:
+                    self.Logger.debug(f"{self._getLogTag()} Sending Ws Message {jsonStr}")
+                ws.Send(Buffer(jsonStr.encode()), isData=False)
 
             # If we aren't waiting for a response, we are done.
             if pendingContext is None:
@@ -410,8 +467,10 @@ class Connection(IHomeAssistantWebSocket):
             # We got the response, return it.
             return pendingContext.Response
 
-            # Wait for the response.
         except Exception as e:
+            with self.PendingContextsLock:
+                if ws is self.Ws:
+                    self.EventSubscriptions.pop(msgId, None)
             Sentry.OnException("SendMsg exception.", e)
         finally:
             # If we have a pending context, make sure to remove it.

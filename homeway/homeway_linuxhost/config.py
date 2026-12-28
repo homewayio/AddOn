@@ -35,6 +35,7 @@ class Config:
     # Sage stuff.
     SageSection = "sage"
     SagePrefixStringKey = "sage_prefix"
+    SagePortKey = "sage_port"
 
     # WebRTC stuff.
     WebRtcSection = "webrtc"
@@ -47,6 +48,7 @@ class Config:
     # The objects must have two parts, first, a string they target. If the string is found, the comment will be inserted above the target string. This can be a section or value.
     # A string, which is the comment to be inserted.
     c_ConfigComments = [
+        { "Target": SagePortKey, "Comment": "Sage Wyoming TCP port. Only change this if another service uses 11027. Update the Wyoming integration in Home Assistant after changing it."},
         { "Target": HaIpOrHostnameKey,  "Comment": "This is the IP or hostname used to connect to Home Assistant."},
         { "Target": HaPortKey,  "Comment": "This is the port used to connect to Home Assistant."},
         { "Target": HaUseHttps,  "Comment": "True or false if the ip/port requires https."},

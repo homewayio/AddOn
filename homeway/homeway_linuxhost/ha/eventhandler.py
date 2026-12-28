@@ -13,6 +13,7 @@ from homeway.sentry import Sentry
 from homeway.httpsessions import HttpSessions
 from homeway.interfaces import IHomeAssistantWebSocket, IHomeContext
 
+from .alexasync import AlexaSync
 from .serverinfo import ServerInfo
 
 
@@ -59,6 +60,7 @@ class PendingLifecycleEvent:
         self.OldWireState:Optional[Dict[str, Any]] = None
         self.CreatedAt = createdAt
         self.ReadyAt = createdAt
+        self.Retries = 0
 
 
 # Tracks a discrete occurrence event (like a doorbell ring or button press).
@@ -332,12 +334,15 @@ class EventHandler:
     ))
 
 
-    def __init__(self, logger:logging.Logger, pluginId:str, devLocalHomewayServerAddress:Optional[str]) -> None:
+    def __init__(self, logger:logging.Logger, pluginId:str, devLocalHomewayServerAddress:Optional[str], storageDir:Optional[str]=None) -> None:
         self.Logger = logger
         self.PluginId = pluginId
         self.HomewayApiKey:Optional[str] = None
         self.DevLocalHomewayServerAddress:Optional[str] = devLocalHomewayServerAddress
         self.HaVersion:Optional[str] = None
+        self.AlexaSync = AlexaSync(logger, storageDir, pluginId, self.c_MaxTrackedEntities)
+        self.UploadFailedAt:Optional[float] = None
+        self.LastSuccessfulUpload:Optional[float] = None
 
         # Must be C or F, default to C until the config API tells us otherwise.
         self.HaTempUnits = "C"
@@ -365,6 +370,8 @@ class EventHandler:
         # Per-entity state memory, generation fences, and rate limiters (bounded by c_MaxTrackedEntities).
         self.LastReportedStates:Dict[str, StateSnapshot] = {}
         self.EntityGenerationCounter = 0
+        self.LifecycleVersion = 0
+        self.LifecycleVersions:Dict[str, int] = {}
         self.EntityGenerations:Dict[str, int] = {}
         self.EntityRateLimiters:Dict[str, EntityRateLimiter] = {}
         self.OccurrenceRateLimiters:Dict[str, OccurrenceRateLimiter] = {}
@@ -448,7 +455,7 @@ class EventHandler:
 
         # Pull out the common fields. Note old_state or new_state can legitimately be None on add/remove.
         eventData:Optional[Dict[str, Any]] = eventRoot.get("data", None)
-        if eventData is None:
+        if not isinstance(eventData, dict):
             self.Logger.warning("Event Handler got an event that was missing the data field.")
             return
         entityId:Optional[str] = eventData.get("entity_id", None)
@@ -457,6 +464,10 @@ class EventHandler:
             return
         newState_CanBeNone:Optional[Dict[str, Any]] = eventData.get("new_state", None)
         oldState_CanBeNone:Optional[Dict[str, Any]] = eventData.get("old_state", None)
+        if any(state is not None and (not isinstance(state, dict) or not isinstance(state.get("attributes", {}), dict))
+               for state in (newState_CanBeNone, oldState_CanBeNone)):
+            self.Logger.warning("Ignoring malformed HA state.")
+            return
         if newState_CanBeNone is None and oldState_CanBeNone is None:
             self.Logger.debug(f"Event Handler got an event missing both new_state and old_state for {entityId}.")
             return
@@ -561,6 +572,13 @@ class EventHandler:
             self.WakeCondition.notify_all()
 
 
+    def _MarkLifecycleChangeLocked(self, entityId:str) -> None:
+        self.LifecycleVersion += 1
+        self.LifecycleVersions.pop(entityId, None)
+        self._EvictIfNeededLocked(self.LifecycleVersions)
+        self.LifecycleVersions[entityId] = self.LifecycleVersion
+
+
     def _HandleLifecycleStateChange(self, entityId:str, newState:Optional[Dict[str, Any]], oldState:Optional[Dict[str, Any]], now:float) -> None:
         # Always forget stale per-entity state tracking on add/remove/rename, even if the entity
         # is hidden or validation fails below.
@@ -591,24 +609,36 @@ class EventHandler:
         if oldState is not None:
             oldSnapshot = self._BuildStateSnapshot(entityId, oldState, self.HaTempUnits)
             if oldSnapshot is None:
-                return
-            oldWireState = oldSnapshot.WireState
+                if newState is not None:
+                    return
+                oldWireState = self._MakeRemovalPlaceholderState(entityId)
+            else:
+                oldWireState = oldSnapshot.WireState
 
         item = PendingLifecycleEvent(entityId, "both", targets, now)
         item.NewWireState = newWireState
         item.OldWireState = oldWireState
         item.ReadyAt = now + self.c_LifecycleCoalesceDelaySec
 
+        # A full delete covers both assistants. A re-creation may only be
+        # exposed to one, in which case the other deletion is still required.
+        covered = (True, True)
+        if newState is not None and self.HomeContext is not None:
+            entity = self.HomeContext.GetEntityById(entityId)
+            covered = self._GetAssistantTargets(self.HomeContext, entity) if entity is not None else (False, False)
         with self.WakeCondition:
-            # Only a full HA entity removal (newState is None, sent to both assistants) supersedes
-            # pending single-assistant exposure events. A rename or add must NOT erase an unsent
-            # Alexa/Google exposure removal for the other assistant!
-            if newState is None:
-                self.PendingLifecycle.pop((entityId, "alexa"), None)
-                self.PendingLifecycle.pop((entityId, "google"), None)
+            self._MarkLifecycleChangeLocked(entityId)
             existing = self.PendingLifecycle.get(item.Key)
+            if existing is not None and existing.NewWireState is None and newState is not None:
+                del self.PendingLifecycle[item.Key]
+                if covered[0] != covered[1]:
+                    self._RestoreLifecycleLocked(existing, existing.ReadyAt, covered)
+            if covered[0]:
+                self.PendingLifecycle.pop((entityId, "alexa"), None)
+            if covered[1]:
+                self.PendingLifecycle.pop((entityId, "google"), None)
             if existing is not None:
-                item.ReadyAt = existing.ReadyAt
+                item.ReadyAt = min(item.ReadyAt, existing.ReadyAt)
             else:
                 self._EvictIfNeededLocked(self.PendingLifecycle)
             self.PendingLifecycle[item.Key] = item
@@ -658,11 +688,27 @@ class EventHandler:
             self.Logger.warning("Entity Registry Updated Event received, but missing entity_id field. Ignoring event.")
             return
 
-        # We only need to push assistant add/remove events when assistant exposure (`options`) changed.
-        changesDict:Optional[Dict[str, Any]] = dataDict.get("changes", None)
-        if not isinstance(changesDict, dict):
-            return
-        if changesDict.get("options", None) is None:
+        # Registry updates can be the only notification for a script or scene. Use
+        # the same slot as state_changed so a duplicate removal coalesces with it.
+        with self.WakeCondition:
+            self._MarkLifecycleChangeLocked(entityId)
+        action = dataDict.get("action")
+        oldId = dataDict.get("old_entity_id")
+        renamed = action == "update" and isinstance(oldId, str) and bool(oldId) and oldId != entityId
+        if action == "remove" or renamed:
+            removedId = oldId if action != "remove" and isinstance(oldId, str) else entityId
+            with self.RegistryCondition:
+                self.PendingRegistryUpdates.pop(removedId, None)
+            self._HandleLifecycleStateChange(removedId, None, self._MakeRemovalPlaceholderState(removedId), time.monotonic())
+            if action == "remove":
+                return
+
+        # An ID change creates a new endpoint. Compare against an unexposed
+        # baseline and require a fresh, exposed registry entry and live state.
+        changesDict:Optional[Dict[str, Any]] = dataDict.get("changes")
+        if renamed or action == "create":
+            changesDict = {"options": {}}
+        if not isinstance(changesDict, dict) or not isinstance(changesDict.get("options"), dict):
             return
 
         now = time.monotonic()
@@ -686,15 +732,15 @@ class EventHandler:
     def _RegistryWorker(self) -> None:
         while True:
             try:
-                batch = self._WaitForRegistryBatch()
+                batch, version = self._WaitForRegistryBatch()
                 if batch:
-                    self._ProcessRegistryUpdates(batch)
+                    self._ProcessRegistryUpdates(batch, version)
             except Exception as e:
                 Sentry.OnException("EntityRegistryUpdated worker exception.", e)
                 time.sleep(1.0)
 
 
-    def _WaitForRegistryBatch(self) -> Dict[str, Dict[str, Any]]:
+    def _WaitForRegistryBatch(self) -> Tuple[Dict[str, Dict[str, Any]], int]:
         with self.RegistryCondition:
             while True:
                 if len(self.PendingRegistryUpdates) == 0:
@@ -718,10 +764,12 @@ class EventHandler:
                 self.PendingRegistryUpdates = {}
                 self.RegistryFirstAddAt = None
                 self.RegistryLastAddAt = None
-                return batch
+                return batch, self.LifecycleVersion
 
 
-    def _ProcessRegistryUpdates(self, pendingRegistryUpdates:Dict[str, Dict[str, Any]]) -> None:
+    def _ProcessRegistryUpdates(self, pendingRegistryUpdates:Dict[str, Dict[str, Any]], version:Optional[int]=None) -> None:
+        if version is None:
+            version = self.LifecycleVersion
         if self.HaWebSocketCon is None or self.HomeContext is None:
             self.Logger.error("Entity Registry Updated Event received, but no HA WebSocket connection or Home Context is registered. Ignoring event.")
             return
@@ -773,10 +821,10 @@ class EventHandler:
         additionsNeeded:List[Tuple[str, bool, bool]] = []
         for entityId, alexaChangedTo, googleChangedTo in exposureChanges:
             if alexaChangedTo is False:
-                self._QueueExposureLifecycleEvent(entityId, "alexa", False, self._MakeRemovalPlaceholderState(entityId))
+                self._QueueExposureLifecycleEvent(entityId, "alexa", False, self._MakeRemovalPlaceholderState(entityId), version)
                 queuedAny = True
             if googleChangedTo is False:
-                self._QueueExposureLifecycleEvent(entityId, "google", False, self._MakeRemovalPlaceholderState(entityId))
+                self._QueueExposureLifecycleEvent(entityId, "google", False, self._MakeRemovalPlaceholderState(entityId), version)
                 queuedAny = True
 
             needAlexaAdd = alexaChangedTo is True
@@ -788,10 +836,10 @@ class EventHandler:
         # Because add events only fire once, give `get_states` one quick retry if HA was momentarily busy.
         if len(additionsNeeded) > 0:
             response = self.HaWebSocketCon.SendAndReceiveMsg({"type": "get_states"})
-            if response is None or response.get("success") is not True or "result" not in response:
+            if response is None or response.get("success") is not True or not isinstance(response.get("result"), list):
                 time.sleep(self.c_RegistryGetStatesRetryDelaySec)
                 response = self.HaWebSocketCon.SendAndReceiveMsg({"type": "get_states"})
-            if response is None or response.get("success") is not True or "result" not in response:
+            if response is None or response.get("success") is not True or not isinstance(response.get("result"), list):
                 self.Logger.warning("Entity Registry Updated Event received, but failed to get entity states from the HA WebSocket connection. Ignoring event.")
             else:
                 stateByEntityId:Dict[str, Dict[str, Any]] = {}
@@ -815,10 +863,10 @@ class EventHandler:
                         continue
 
                     if needAlexaAdd:
-                        self._QueueExposureLifecycleEvent(entityId, "alexa", True, snapshot.WireState)
+                        self._QueueExposureLifecycleEvent(entityId, "alexa", True, snapshot.WireState, version)
                         queuedAny = True
                     if needGoogleAdd:
-                        self._QueueExposureLifecycleEvent(entityId, "google", True, snapshot.WireState)
+                        self._QueueExposureLifecycleEvent(entityId, "google", True, snapshot.WireState, version)
                         queuedAny = True
 
         if queuedAny:
@@ -836,7 +884,22 @@ class EventHandler:
         return {"state": "off", "attributes": {"friendly_name": friendlyName}}
 
 
-    def _QueueExposureLifecycleEvent(self, entityId:str, scope:str, isExposed:bool, wireState:Dict[str, Any]) -> None:
+    def ReconcileAlexa(self, entities:List[Dict[str, Any]], version:int) -> None:
+        if self.HomeContext is None or self.HaWebSocketCon is None:
+            return
+        changes = self.AlexaSync.CheckRegistry(entities, self.HomeContext, self.HaWebSocketCon)
+        for entityId, state in changes:
+            if state is None:
+                wire = self._MakeRemovalPlaceholderState(entityId)
+            else:
+                snapshot = self._BuildStateSnapshot(entityId, state, self.HaTempUnits)
+                if snapshot is None:
+                    continue
+                wire = snapshot.WireState
+            self._QueueExposureLifecycleEvent(entityId, "alexa", state is not None, wire, version, reconcile=True)
+
+
+    def _QueueExposureLifecycleEvent(self, entityId:str, scope:str, isExposed:bool, wireState:Dict[str, Any], version:Optional[int]=None, reconcile:bool=False) -> None:
         now = time.monotonic()
         targets = (True, False) if scope == "alexa" else (False, True)
         item = PendingLifecycleEvent(entityId, scope, targets, now)
@@ -850,9 +913,32 @@ class EventHandler:
         item.ReadyAt = now
 
         with self.WakeCondition:
+            # An HA request may return after an entity was removed or re-exposed.
+            # Check the version while holding the same lock as the mailbox update.
+            if version is not None and self.LifecycleVersions.get(entityId, 0) > version:
+                return
+            if reconcile and (item.Key in self.PendingLifecycle or (entityId, "both") in self.PendingLifecycle):
+                return
+            full = self.PendingLifecycle.get((entityId, "both"))
+            if full is not None:
+                if full.NewWireState is None:
+                    if not isExposed:
+                        return
+                    # Re-exposure supersedes the deletion for this assistant only.
+                    other = "google" if scope == "alexa" else "alexa"
+                    del self.PendingLifecycle[full.Key]
+                    full.TargetScope = other
+                    full.Key = (entityId, other)
+                    full.Targets = (other == "alexa", other == "google")
+                    self.PendingLifecycle[full.Key] = full
+                elif isExposed:
+                    # The pending add/rename already resolves current exposure at send time.
+                    self.PendingLifecycle.pop(item.Key, None)
+                    return
             if item.Key not in self.PendingLifecycle:
                 self._EvictIfNeededLocked(self.PendingLifecycle)
             self.PendingLifecycle[item.Key] = item
+            self.WakeCondition.notify_all()
 
 
     # Single background worker that owns scheduling, exposure resolution, batching, and HTTPS uploads.
@@ -938,13 +1024,21 @@ class EventHandler:
             batch.HasStartupSync = True
             remaining -= 1
 
-        if remaining > 0 and self.PendingLifecycle:
+        # An idempotent device report can be retried for much longer than a state
+        # change. Never include a button press, startup sync or another report type.
+        if not batch.HasStartupSync and remaining > 0 and self.PendingLifecycle:
             readyLifecycle = [item for item in self.PendingLifecycle.values() if item.ReadyAt <= now]
             readyLifecycle.sort(key=lambda item: item.ReadyAt)
-            for lifecycleItem in readyLifecycle[:remaining]:
+            for lifecycleItem in readyLifecycle:
+                if (lifecycleItem.NewWireState is None) != (readyLifecycle[0].NewWireState is None):
+                    break
                 del self.PendingLifecycle[lifecycleItem.Key]
                 batch.LifecycleItems.append(lifecycleItem)
                 remaining -= 1
+                if remaining == 0:
+                    break
+            if batch.LifecycleItems:
+                return batch
 
         # Google Home deduplicates by EntityId within a single batch, so keep at most one
         # occurrence per entity in a batch. A second press of the same doorbell stays at the
@@ -998,6 +1092,16 @@ class EventHandler:
                     for stateItem in batch.StateItems:
                         if self.InFlightStates.get(stateItem.EntityId) is stateItem:
                             del self.InFlightStates[stateItem.EntityId]
+            if batch.LifecycleItems:
+                # An add can supersede a failed deletion before we know its exposure.
+                # If the replacement never reached Alexa, verify it against live HA
+                # once the sender no longer has an Alexa retry for this endpoint.
+                with self.WakeCondition:
+                    unscheduled = [item.EntityId for item in batch.LifecycleItems
+                                   if (item.EntityId, "alexa") not in self.PendingLifecycle
+                                   and (item.EntityId, "both") not in self.PendingLifecycle]
+                if unscheduled and self.AlexaSync.ResumeReconciliation(unscheduled):
+                    self._FireHomeContextUpdateCallback()
 
 
     # Resolves assistant exposure on the sender thread (off the WS thread) and builds wire payloads.
@@ -1011,11 +1115,18 @@ class EventHandler:
 
         for lifecycleItem in batch.LifecycleItems:
             targets = lifecycleItem.Targets
-            if targets is None:
-                targets, refreshedRegistry = self._ResolveAssistantTargets(lifecycleItem.EntityId, refreshedRegistry)
-                if targets is None:
+            if lifecycleItem.NewWireState is not None:
+                current, refreshedRegistry = self._ResolveAssistantTargets(lifecycleItem.EntityId, refreshedRegistry, requireExposure=True)
+                if current is None:
                     unexposedEntityIds.append(lifecycleItem.EntityId)
                     continue
+                # A retry can lose exposure but must never gain a new destination.
+                targets = current if targets is None else (current[0] and targets[0], current[1] and targets[1])
+                if not any(targets):
+                    continue
+                lifecycleItem.Targets = targets
+            if targets is None:
+                continue
             wireEvent = self._MakeWireEvent(lifecycleItem.EntityId, targets, lifecycleItem.NewWireState, lifecycleItem.OldWireState)
             prepared.append(PreparedEvent("lifecycle", wireEvent, lifecycleItem))
 
@@ -1062,7 +1173,7 @@ class EventHandler:
     # Returns (isAlexa, isGoogle), or None if the entity is disabled / not exposed to either assistant.
     # If the entity isn't in the cached registry yet, force-refreshes HomeContext at most once per batch;
     # if it's still absent (e.g. legacy non-registry entity or refresh failed), falls back to (True, True).
-    def _ResolveAssistantTargets(self, entityId:str, alreadyRefreshed:bool) -> Tuple[Optional[Tuple[bool, bool]], bool]:
+    def _ResolveAssistantTargets(self, entityId:str, alreadyRefreshed:bool, requireExposure:bool=False) -> Tuple[Optional[Tuple[bool, bool]], bool]:
         if self.HomeContext is None:
             return (True, True), alreadyRefreshed
 
@@ -1072,7 +1183,7 @@ class EventHandler:
             alreadyRefreshed = True
 
         if entity is None:
-            return (True, True), alreadyRefreshed
+            return (None if requireExposure else (True, True)), alreadyRefreshed
 
         alexa, google = self._GetAssistantTargets(self.HomeContext, entity)
         if not (alexa or google):
@@ -1091,11 +1202,18 @@ class EventHandler:
             return "dropped"
         body, encodedEvents = encoded
 
+        # Persist only the IDs that survived serialization. Recover from live HA
+        # state on restart instead of replaying potentially obsolete attributes.
+        tracked = [e.WireEvent["EntityId"] for e in encodedEvents if e.Kind == "lifecycle" and e.WireEvent.get("IsUpdateForAlexa", True)]
+        if tracked:
+            self.AlexaSync.MarkPending(tracked)
+
         url = "https://homeway.io/api/plugin-api/statechangeevents"
         if self.DevLocalHomewayServerAddress is not None:
             url = f"http://{self.DevLocalHomewayServerAddress}/api/plugin-api/statechangeevents"
         self.Logger.debug(f"AssistantEventSender uploading {len(encodedEvents)} events ({len(body)} bytes).")
 
+        lifecycle = all(event.Kind == "lifecycle" for event in encodedEvents)
         serverErrorAttempts = 0
         readTimeoutAttempts = 0
         retriedAfterKeyRotation = False
@@ -1103,6 +1221,7 @@ class EventHandler:
 
         while True:
             try:
+                started = time.monotonic()
                 result = HttpSessions.GetSession(url).post(
                     url,
                     data=body,
@@ -1111,6 +1230,9 @@ class EventHandler:
                 )
 
                 if 200 <= result.status_code < 300:
+                    self.Logger.debug("Assistant upload accepted in %.2fs (%d events).", time.monotonic() - started, len(encodedEvents))
+                    if tracked:
+                        self.AlexaSync.Finish(tracked, "NewState" in encodedEvents[0].WireEvent)
                     self._CommitBatchSuccess(encodedEvents)
                     return "sent"
 
@@ -1126,10 +1248,22 @@ class EventHandler:
                         body, encodedEvents = reencoded
                         continue
 
-                # Any other 4xx (except 429 rate limit) is a permanent rejection for this chunk.
-                if 400 <= result.status_code < 500 and result.status_code != 429:
+                if 400 <= result.status_code < 500 and result.status_code not in (408, 429):
+                    if tracked:
+                        # Remember a permanent rejection until exposure changes.
+                        self.AlexaSync.Finish(tracked, "NewState" in encodedEvents[0].WireEvent)
                     self.Logger.error(f"Assistant state upload rejected with HTTP {result.status_code}, dropping chunk of {len(encodedEvents)} events.")
                     return "dropped"
+
+                self._RecordUploadFailure(f"HTTP {result.status_code}")
+                if lifecycle:
+                    headers = getattr(result, "headers", None)
+                    if result.status_code == 503 and headers is not None and headers.get("X-Homeway-Retry-Assistant") == "alexa":
+                        # Google already received its independent sync request.
+                        encodedEvents = [e for e in encodedEvents if e.WireEvent.get("IsUpdateForAlexa", True)]
+                        for event in encodedEvents:
+                            event.Source.Targets = (True, False)
+                    return self._RetryDeviceReport(encodedEvents, self._GetRetryDelayForResponse(result, 0.0))
 
                 # 429 or 5xx: retry this isolated chunk a bounded number of times so transient
                 # deploys succeed, but keep it simple and best-effort — drop after a few tries so
@@ -1151,6 +1285,9 @@ class EventHandler:
                 body, encodedEvents = refreshed
 
             except requests.exceptions.ReadTimeout:
+                self._RecordUploadFailure("ReadTimeout")
+                if lifecycle:
+                    return self._RetryDeviceReport(encodedEvents, self.c_ReadTimeoutRetryDelaySec)
                 # A ReadTimeout can hide a POST that the service is still sending to Alexa!
                 # Keep retries isolated to this chunk, wait longer, and cap attempts strictly so we
                 # never spin up a duplicate-report amplification loop.
@@ -1167,12 +1304,61 @@ class EventHandler:
                 body, encodedEvents = refreshed
 
             except requests.exceptions.RequestException as e:
-                # Connection error, DNS error, ConnectTimeout, etc. — the server never got this chunk.
+                # Transport errors can occur before or during a request.
                 # Re-merge into the mailbox so newer HA changes keep coalescing while offline, and
                 # back off before trying again.
-                self.Logger.warning(f"Assistant state upload failed with {type(e).__name__}, re-merging into mailbox for retry.")
+                reason = type(e).__name__
+                if isinstance(e, requests.exceptions.SSLError):
+                    reason = "TLS certificate verification failed" if "CERTIFICATE_VERIFY_FAILED" in str(e) else "TLS connection failed"
+                self._RecordUploadFailure(reason)
                 self._RequeuePreparedAfterTransportFailure(encodedEvents, time.monotonic())
                 return "requeued"
+
+
+    def _RecordUploadFailure(self, reason:str) -> None:
+        now = time.monotonic()
+        if self.UploadFailedAt is None:
+            self.UploadFailedAt = now
+            last = "never" if self.LastSuccessfulUpload is None else f"{now - self.LastSuccessfulUpload:.0f}s ago"
+            self.Logger.warning("Assistant upload failed (%s). Last successful upload: %s.", reason, last)
+
+
+    def _RetryDeviceReport(self, events:List[PreparedEvent], minimumDelay:float) -> str:
+        # Leave the sender free to handle other endpoints and fresh occurrences.
+        now = time.monotonic()
+        with self.WakeCondition:
+            for event in events:
+                item:PendingLifecycleEvent = event.Source
+                delay = min(300.0, self.c_ServerErrorBackoffInitialSec * (2 ** min(8, item.Retries)))
+                item.Retries += 1
+                self._RestoreLifecycleLocked(item, now + max(minimumDelay, delay))
+            self.WakeCondition.notify_all()
+        return "requeued"
+
+
+    def _RestoreLifecycleLocked(self, item:PendingLifecycleEvent, readyAt:float, covered:Tuple[bool, bool]=(False, False)) -> None:
+        # Respect newer changes per assistant. A Google-only rename cannot cancel
+        # a failed Alexa deletion, and a failed Google add can never become an Alexa add.
+        full = self.PendingLifecycle.get((item.EntityId, "both"))
+        if full is not None:
+            if full.NewWireState is None or item.NewWireState is not None:
+                return
+            entity = self.HomeContext.GetEntityById(item.EntityId) if self.HomeContext is not None else None
+            if self.HomeContext is None or entity is None:
+                return
+            covered = self._GetAssistantTargets(self.HomeContext, entity)
+        if item.Targets is not None:
+            alexa = item.Targets[0] and not covered[0] and (item.EntityId, "alexa") not in self.PendingLifecycle
+            google = item.Targets[1] and not covered[1] and (item.EntityId, "google") not in self.PendingLifecycle
+            if not (alexa or google):
+                return
+            if not (alexa and google):
+                item.TargetScope = "alexa" if alexa else "google"
+                item.Key = (item.EntityId, item.TargetScope)
+                item.Targets = (alexa, google)
+        self._EvictIfNeededLocked(self.PendingLifecycle)
+        item.ReadyAt = readyAt
+        self.PendingLifecycle[item.Key] = item
 
 
     def _FilterExpiredOccurrencesBeforeRetry(self, currentBody:bytes, encodedEvents:List[PreparedEvent], apiKey:str, now:float) -> Optional[Tuple[bytes, List[PreparedEvent]]]:
@@ -1211,9 +1397,12 @@ class EventHandler:
 
     # Commits LastReportedStates after a 2xx upload and reconciles any newer updates that arrived
     # while the POST was in flight!
-    # Note: the service treats 200 as "batch accepted" (best-effort delivery to Alexa/Google),
-    # which is good enough for our dedup cache — we don't want partial-chunk retries replaying reports.
+    # State changes remain best effort. Device report delivery has a separate retry queue.
     def _CommitBatchSuccess(self, encodedEvents:List[PreparedEvent]) -> None:
+        self.LastSuccessfulUpload = time.monotonic()
+        if self.UploadFailedAt is not None:
+            self.Logger.info("Assistant uploads recovered after %.1fs.", self.LastSuccessfulUpload - self.UploadFailedAt)
+            self.UploadFailedAt = None
         with self.WakeCondition:
             self.ConsecutiveTransportFailures = 0
             self.NextSendAllowedAt = 0.0
@@ -1252,10 +1441,7 @@ class EventHandler:
                 self.PendingStartupSync = True
 
             for lifecycleItem in batch.LifecycleItems:
-                if lifecycleItem.Key not in self.PendingLifecycle:
-                    self._EvictIfNeededLocked(self.PendingLifecycle)
-                    lifecycleItem.ReadyAt = now
-                    self.PendingLifecycle[lifecycleItem.Key] = lifecycleItem
+                self._RestoreLifecycleLocked(lifecycleItem, now)
 
             for occurrenceItem in reversed(batch.OccurrenceItems):
                 if (now - occurrenceItem.CreatedAt) <= self.c_OccurrenceMaxAgeSec and len(self.PendingOccurrences) < self.c_MaxPendingOccurrences:

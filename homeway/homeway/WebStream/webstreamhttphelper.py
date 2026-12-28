@@ -9,7 +9,7 @@ import urllib3
 import octoflatbuffers
 
 from .uploadbody import UploadBody
-from .headerimpl import HeaderHelper
+from .headerimpl import HeaderHelper, InvalidAbsoluteUrlError
 from .headerimpl import BaseProtocol
 
 from ..interfaces import IWebStream, IWebStreamHelper
@@ -24,7 +24,7 @@ from ..sentry import Sentry
 from ..compat import Compat
 from ..httpresult import HttpResult, HttpResultOrNone
 from ..httpheaderpolicy import HttpHeaderPolicy
-from ..httpstreamaccumulationreader import HttpStreamAccumulationReader
+from ..httpstreamaccumulationreader import HttpBodyReadError, HttpStreamAccumulationReader
 from ..Proto import HttpHeader
 from ..Proto import WebStreamMsg
 from ..Proto import MessageContext
@@ -82,6 +82,10 @@ class WebStreamHttpHelper(IWebStreamHelper):
         # If this is not None, we are doing the unknown body read. Then the rest of the body reads must use this same system.
         self.HttpStreamAccumulationReader:Optional[HttpStreamAccumulationReader] = None
 
+        # The response whose body is being sent. If the accumulation reader above isn't used, this stream's thread reads the body directly,
+        # and Close() uses this to wake it up.
+        self.ResponseBeingRead:Optional[requests.Response] = None
+
         # Perf stats
         self.BodyReadTimeSec = 0.0
         self.ServiceUploadTimeSec = 0.0
@@ -116,6 +120,10 @@ class WebStreamHttpHelper(IWebStreamHelper):
         # WE CAN NOT BLOCK IN THIS FUNCTION OR THE MAIN WEBSOCKET WILL BE HUNG.
         if self.HttpStreamAccumulationReader is not None:
             self.HttpStreamAccumulationReader.CloseAsync()
+        elif self.ResponseBeingRead is not None:
+            # Otherwise, the stream thread might be blocked reading the body itself, for example from a webcam that stopped sending frames.
+            # Wake it up, or it will hold on to the thread and socket until the read timeout. This doesn't block, and does nothing if the body is already done.
+            StreamReadHelper.InterruptRead(self.ResponseBeingRead.raw)
 
 
     # Called when a new message has arrived for this stream from the server.
@@ -137,13 +145,12 @@ class WebStreamHttpHelper(IWebStreamHelper):
         # If the data is done flag is set, that indicates that
         # the full upload buffer has been transmitted.
         if webStreamMsg.IsDataTransmissionDone():
-            # If we didn't know the upload size, we need to finalize it now
-            self.UploadBody.Finalize()
-
-            # Do the request. This will block this thread until it's done and the entire response is sent.
-            # We want to make sure we destroy the compression context after this returns, no matter what.
+            # Compressed uploads rent codecs during finalize, including on failure.
+            # The stream thread still owns UploadBody cleanup in OnWebStreamThreadExit.
             with self.CompressionContext:
-                self.executeHttpRequest()
+                self.UploadBody.Finalize()
+                if not self.IsClosed:
+                    self.executeHttpRequest()
 
             # Return true since this stream is now done
             return True
@@ -183,8 +190,15 @@ class WebStreamHttpHelper(IWebStreamHelper):
                 self.Logger.error(self.getLogMsgPrefix()+ " request open message had no initial context.")
                 raise Exception("Http request open message had no initial context")
 
-            # Setup the headers
-            sendHeaders = HeaderHelper.GatherRequestHeaders(self.Logger, httpInitialContext, BaseProtocol.Http)
+            # Older services may mark an invalid address as absolute. Never
+            # substitute the default host or turn a bad target into a session error.
+            try:
+                sendHeaders = HeaderHelper.GatherRequestHeaders(self.Logger, httpInitialContext, BaseProtocol.Http)
+            except InvalidAbsoluteUrlError:
+                self.Logger.info(self.getLogMsgPrefix() + "Invalid absolute request URL.")
+                self.WebStream.SetClosedDueToFailedRequestConnection()
+                self.WebStream.Close()
+                return
 
             # Find the method
             method = StreamMsgBuilder.BytesToString(httpInitialContext.Method())
@@ -362,6 +376,14 @@ class WebStreamHttpHelper(IWebStreamHelper):
             isFirstResponse = True
             isLastMessage = False
             messageCount = 0
+
+            # Allow Close() to interrupt our body reads.
+            # This must be set before the loop checks IsClosed, so no matter when we are closed, either the loop sees it or the read is interrupted.
+            response = hwHttpResult.ResponseForBodyRead
+            if response is not None and hasResponseBody and not self.IsUsingFullBodyBuffer and not self.IsUsingCustomBodyStreamCallbacks:
+                StreamReadHelper.PrepareForInterrupt(response.raw)
+                self.ResponseBeingRead = response
+
             # Continue as long as the stream isn't closed and we haven't sent the close message.
             # We don't check th body read sizes here, because we don't want to duplicate that logic check.
             while self.IsClosed is False and isLastMessage is False:
@@ -395,7 +417,15 @@ class WebStreamHttpHelper(IWebStreamHelper):
                     # Start by reading data from the response.
                     # This function will return a read length of 0 and a null data offset if there's nothing to read.
                     # Otherwise, it will return the length of the read data and the data offset in the buffer.
-                    nonCompressedBodyReadSize, lastBodyReadLength, dataOffset = self.readContentFromBodyAndMakeDataVector(builderContext, hwHttpResult, boundaryStr, compressBody, contentTypeLower, contentLength, responseHandlerContext)
+                    try:
+                        nonCompressedBodyReadSize, lastBodyReadLength, dataOffset = self.readContentFromBodyAndMakeDataVector(builderContext, hwHttpResult, boundaryStr, compressBody, contentTypeLower, contentLength, responseHandlerContext)
+                    except HttpBodyReadError:
+                        # A control-only close signals a failed request. Sending
+                        # the normal final message would bless a truncated body.
+                        if not self.IsClosed:
+                            self.Logger.info(f"{self.getLogMsgPrefix()}Upstream HTTP response was interrupted. cl:{contentLength}, got:{nonCompressedContentReadSizeBytes} {uri}")
+                            self.WebStream.Close()
+                        return
                 contentReadBytes += lastBodyReadLength
                 nonCompressedContentReadSizeBytes += nonCompressedBodyReadSize
 
@@ -428,11 +458,11 @@ class WebStreamHttpHelper(IWebStreamHelper):
                     break
 
                 # Validate.
-                if contentLength is not None and nonCompressedContentReadSizeBytes > contentLength:
-                    self.Logger.warning(self.getLogMsgPrefix()+" the http stream read more data than the content length indicated.")
-                if dataOffset is None and contentLength is not None and nonCompressedContentReadSizeBytes < contentLength:
-                    # This might happen if the connection closes unexpectedly before the transfer is done.
-                    self.Logger.warning(self.getLogMsgPrefix()+f" we expected a fixed length response, but the body read completed before we read it all. cl:{contentLength}, got:{nonCompressedContentReadSizeBytes} {uri}")
+                if hasResponseBody and contentLength is not None and (nonCompressedContentReadSizeBytes > contentLength
+                        or (dataOffset is None and nonCompressedContentReadSizeBytes < contentLength)):
+                    self.Logger.warning(f"{self.getLogMsgPrefix()}Upstream response length mismatch, closing this stream. cl:{contentLength}, got:{nonCompressedContentReadSizeBytes} {uri}")
+                    self.WebStream.Close()
+                    return
 
                 # Check if this is the last message.
                 # This is the last message if...
@@ -706,7 +736,14 @@ class WebStreamHttpHelper(IWebStreamHelper):
                                 httpResult,
                                 accumulationTimeSec=0.010,
                             )
+                            # Close may race with the constructor before the reader
+                            # is published to the shared websocket thread.
+                            if self.IsClosed:
+                                self.HttpStreamAccumulationReader.CloseAsync()
+                                return (0, 0, None)
                         finalDataBuffer = self.HttpStreamAccumulationReader.Read()
+                        if finalDataBuffer is None and self.HttpStreamAccumulationReader.ReadFailed:
+                            raise HttpBodyReadError()
                     else:
                         # If there is no boundary string, but we know the content length, it's safe to just read.
                         # This will block until either the full defaultBodyReadSizeBytes is read or the full request has been received.
@@ -751,14 +788,17 @@ class WebStreamHttpHelper(IWebStreamHelper):
 
             # If the final data buffer has been set to None, it means the body is not empty
             if finalDataBuffer is None:
-                # Return empty to indicate the body has been fully read.
+                # A handler normally rewrites Content-Length after a complete
+                # read. Never replace an expected nonempty body with a zero.
+                if responseHandlerContext is not None and contentLength:
+                    raise HttpBodyReadError()
                 return (0, 0, None)
 
             # Before we do any compression, check if there is a response handler context, meaning there's a response handler that
             # might want to edit the body buffer before it's compressed.
             if responseHandlerContext:
                 if contentLength is not None and len(finalDataBuffer) != contentLength:
-                    self.Logger.error("We detected the read of the web request response handler message, but the buffer size doesn't match the content length.")
+                    raise HttpBodyReadError()
                 else:
                     # If we have the compat handler, give it the buffer before we finalize the size, as it might want to edit the buffer.
                     webResponseHandler = Compat.GetWebRequestResponseHandler()
@@ -827,6 +867,9 @@ class WebStreamHttpHelper(IWebStreamHelper):
         frameSize = 0
         headerSize = 0
         foundContentLength = False
+        # Read the separator with each frame for forwarding, but a camera may close
+        # immediately after its last payload. Only the declared payload is required.
+        c_optionalTrailerSize = len(b"\r\n")
 
         # If a previous call returned in the middle of a large multipart frame, continue reading only a bounded slice of that same frame.
         if self.MultipartFrameBytesRemaining > 0:
@@ -837,6 +880,10 @@ class WebStreamHttpHelper(IWebStreamHelper):
             # Read however much we can.
             dataReadSize = self.doBodyReadInto(httpResult, tempBufferByteArray, 0, readSize)
             if dataReadSize <= 0:
+                if self.MultipartFrameBytesRemaining > c_optionalTrailerSize:
+                    raise HttpBodyReadError()
+                self.MultipartFrameBytesRemaining = 0
+                self._OnMultipartFrameReadComplete()
                 return 0
 
             # Handle the result.
@@ -883,6 +930,7 @@ class WebStreamHttpHelper(IWebStreamHelper):
                     return tempBufferFilledSize
 
                 tempBufferFilledSize += headerBufferReadSize
+
                 # Validate the headers starts with what we expect.
                 # According the the RFC, the boundary should start with the boundary string or '--' + boundary string.
                 # However, we have also seen \r\n--<str> and also no boundary string for the first frame as well. So this might fire once or twice, and that's fine.
@@ -896,8 +944,6 @@ class WebStreamHttpHelper(IWebStreamHelper):
                     if self.MissingBoundaryWarningCounter % 120 == 0:
                         # Trim the string to print it.
                         outputStr = tempBufferByteArray[:min(tempBufferFilledSize, 40)].decode(errors="ignore")
-
-
                         self.Logger.warning("We read a web stream body frame, but it didn't start with the expected boundary header. expected:'"+boundaryStr+"' got:^^"+outputStr+"^^")
                     self.MissingBoundaryWarningCounter += 1
 
@@ -913,7 +959,7 @@ class WebStreamHttpHelper(IWebStreamHelper):
 
                     # Add 4 bytes for the \r\n\r\n end of header sequence. Also add two bytes for the \r\n at the end of this boundary chunk.
                     headerEnd = headerSize
-                    headerSize += len(endOfAllHeadersMatch) + 2
+                    headerSize += len(endOfAllHeadersMatch) + c_optionalTrailerSize
 
                     # Split out the headers
                     headers = tempBufferByteArray[:headerEnd].split(endOfHeaderMatch)
@@ -931,6 +977,9 @@ class WebStreamHttpHelper(IWebStreamHelper):
                                 foundContentLength = True
                             break
 
+        except HttpBodyReadError:
+            # The stream broke before it ended. This must not be returned as a normal end, or the client will think it got the full body.
+            raise
         except Exception as e:
             Sentry.OnException(self.getLogMsgPrefix()+ " exception thrown in http stream chunk reader", e)
             return 0
@@ -950,7 +999,6 @@ class WebStreamHttpHelper(IWebStreamHelper):
         if toRead < 0:
             # Oops. This means we read into the next chunk.
             # TODO - we could update this logic to correct itself by appending this chunk data on the next chunk, but as it stands it won't work.
-
             # So just put the stream into the no content-length mode and return what we read.
             self.Logger.error(self.getLogMsgPrefix()+ " http stream to read size is less than 0. FrameSize:"+str(frameSize) + " HeaderSize:"+str(headerSize) + " Read:"+str(tempBufferFilledSize))
             self.ChunkedBodyHasNoContentLengthHeaders = True
@@ -964,13 +1012,13 @@ class WebStreamHttpHelper(IWebStreamHelper):
                 tempBufferByteArray = self._EnsureBodyReadTempBufferSize(tempBufferFilledSize + dataReadTargetSize).ForceAsByteArray()
                 dataReadSize = self.doBodyReadInto(httpResult, tempBufferByteArray, tempBufferFilledSize, dataReadTargetSize)
 
-                # If we hit the end of the body, return how much we read already.
+                # A close-delimited response can end without a transport error, even
+                # when the very first read after the frame headers returns EOF.
                 if dataReadSize == 0:
+                    if toRead > c_optionalTrailerSize:
+                        raise HttpBodyReadError()
+                    self._OnMultipartFrameReadComplete()
                     return tempBufferFilledSize
-
-                # Warn if we didn't read all that we requested for this bounded read.
-                if dataReadSize != dataReadTargetSize:
-                    self.Logger.warning(self.getLogMsgPrefix()+" while reading a boundary chunk, doBodyRead didn't return the full size we requested.")
 
                 tempBufferFilledSize += dataReadSize
                 toRead -= dataReadSize
@@ -1035,6 +1083,10 @@ class WebStreamHttpHelper(IWebStreamHelper):
                 raise Exception("doBodyReadInto was called with a result that has not Response object to read from.")
 
             bytesRead, self.BodyReadUseReadInto = StreamReadHelper.ReadIntoByteArray(response.raw, targetBuffer, offset, readSize, self.BodyReadUseReadInto)
+            if self.IsClosed:
+                # Close() interrupts this read by shutting down the socket. Nothing will be sent anymore, and whatever we just read
+                # might not even be valid. For https, reads after the shutdown return the raw encrypted bytes.
+                return 0
             if bytesRead > 0:
                 return bytesRead
 
@@ -1054,24 +1106,15 @@ class WebStreamHttpHelper(IWebStreamHelper):
                 return bytesRead
             return 0
 
-        except requests.exceptions.ChunkedEncodingError as _:
-            # This shouldn't happen now that we don't use the iter_content read, but it doesn't hurt.
+        except requests.exceptions.StreamConsumedError:
+            # A fully consumed non-streamed response has reached normal EOF.
             return 0
-        except requests.exceptions.StreamConsumedError as _:
-            # When this exception is thrown, it means the entire body has been read.
-            return 0
-        except urllib3.exceptions.ReadTimeoutError as _:
-            # Fired then the read times out, this should just close the stream.
-            # TODO - this will leave this stream with an incomplete body size, we should indicate that to the server.
-            return 0
+        except (requests.exceptions.ChunkedEncodingError, urllib3.exceptions.HTTPError, OSError) as e:
+            raise HttpBodyReadError() from e
         except Exception as e:
-            # There doesn't seem to be an exception type for this one, so we will just catch it like this.
-            if "IncompleteRead" in str(e):
-                # Don't do the entire sentry exception print, since it's too long.
-                self.Logger.warning("doBodyRead failed with an IncompleteRead, so the stream is done.")
-                return 0
-            Sentry.OnException(self.getLogMsgPrefix()+ " exception thrown in doBodyReadInto. Ending body read.", e)
-            return 0
+            if not self.IsClosed:
+                Sentry.OnException(self.getLogMsgPrefix()+ " exception thrown in doBodyReadInto. Ending body read.", e)
+            raise HttpBodyReadError() from e
 
 
     # Based on the content length and the content type, determine if we should do a doUnknownBodySizeRead read.
@@ -1095,8 +1138,8 @@ class WebStreamHttpHelper(IWebStreamHelper):
         # So if the content type is something we know won't stream, we don't need to do it.
         # But we have to be careful, because even things like text/plane is used to do streaming logs in HA.
         if contentTypeLower.startswith("text/"):
-            # For text, we only allow plain to take the possibly streamable path.
-            if contentTypeLower.find("plain") != -1:
+            # For text, we only allow plain and server-sent events to take the possibly streamable path.
+            if contentTypeLower.find("plain") != -1 or contentTypeLower.find("event-stream") != -1:
                 return True
             # All other text don't stream.
             return False

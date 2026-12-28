@@ -11,6 +11,7 @@ class Options:
 
     # These are the keys from the options file, as defined in our config.yml file.
     LoggerLevel = "log_level"
+    SagePort = "sage_port"
 
     # This is the location where HA writes the options file, which is auto generated from the
     # config.yml settings and shows up in the HA UI.

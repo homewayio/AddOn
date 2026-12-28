@@ -104,7 +104,7 @@ class CustomFileServer:
         return False
 
 
-    # Must return a HttpRequest.Result object, or None on failure.
+    # The entire reserved namespace belongs to this handler, including missing assets.
     def HandleRequest(self, httpInitialContext:HttpInitialContext) -> HttpResult:
         # Get the request path.
         pathAndQueryParams = StreamMsgBuilder.BytesToString(httpInitialContext.Path())
@@ -118,18 +118,20 @@ class CustomFileServer:
         returnBuffer:Optional[bytes] = None
         headers:Dict[str, str] = {}
         path = path.lower()
-        if path.endswith(CustomFileServer._HomewayCustomIndexJsFileName):
+        if path == self._HomewayCustomPath + self._HomewayCustomIndexJsFileName:
             returnBuffer = self.HomewayJsFileContentsBytes
             headers["Content-Type"] = "application/javascript"
-        elif path.find(CustomFileServer._HomewayCustomIndexCssFileName) != -1:
+        elif path == self._HomewayCustomPath + self._HomewayCustomIndexCssFileName:
             returnBuffer = self.HomewayCssFileContentsBytes
             headers["Content-Type"] = "text/css"
         else:
-            raise Exception(f"CustomFileServer.HandleRequest called with an unmatched path: {path}")
+            # Browsers may request missing assets such as a source map. An exception here
+            # would tear down the whole relay session, including unrelated requests.
+            return HttpResult.Error(404, pathAndQueryParams)
 
-        # This shouldn't be possible, since the client can't make requests before the handshake is ready, and the files are made right after that.
         if returnBuffer is None:
-            raise Exception("CustomFileServer.HandleRequest called before the custom js file is ready.")
+            # A cached page can request an asset while the handshake is finishing.
+            return HttpResult.Error(503, pathAndQueryParams)
         return HttpResult(200, headers, pathAndQueryParams, False, fullBodyBuffer=Buffer(returnBuffer))
 
 

@@ -187,6 +187,7 @@ class FiberManager(IFiberManager):
         class ResponseContext:
             StatusCode:Optional[int] = None
             ErrorMessage:Optional[str] = None
+            ReceivedAudio = False
         response:ResponseContext = ResponseContext()
         async def onDataStreamReceived(statusCode:int, errorMessage:Optional[str], data:Optional[Buffer], dataContext:Optional[SageDataContext.SageDataContext], isFinalDataChunk:bool) -> bool:
             # Set the error string, to either a string or None
@@ -201,6 +202,12 @@ class FiberManager(IFiberManager):
             if data is None or dataContext is None:
                 response.StatusCode = 620
                 raise Exception("Sage Speak got a response with no data or data context?")
+
+            if len(data) > 0:
+                response.ReceivedAudio = True
+            elif isFinalDataChunk and not response.ReceivedAudio:
+                self.Logger.error("Sage Speak ended without returning any audio.")
+                return False
 
             # Create the data object and call the handler.
             # If it returns false, we will stop.
@@ -443,9 +450,18 @@ class FiberManager(IFiberManager):
                     await onDataStreamReceivedCallbackAsync(statusCode, errorMessage, None, None, True)
                     return False
 
-                # Process the data
-                if dataContext is None or statusCode is None or data is None:
-                    raise Exception("Sage Listen got a response that was missing the data context or the status code.")
+                # A final close can omit its context. Preserve a service failure even
+                # when it arrives before the first data chunk. A normal trailing close
+                # reuses the first chunk's context, but a lone 200 close is not a reply.
+                if statusCode is not None and statusCode != 200:
+                    await onDataStreamReceivedCallbackAsync(statusCode, errorMessage, None, None, True)
+                    return False
+                if dataContext is None or statusCode is None:
+                    operation = {SageOperationTypes.Listen: "Listen", SageOperationTypes.Speak: "Speak",
+                                 SageOperationTypes.Chat: "Chat"}.get(requestType, str(requestType))
+                    self.Logger.error(f"Sage {operation} ended without a response context or status (status {statusCode}).")
+                    await onDataStreamReceivedCallbackAsync(620, errorMessage, None, None, True)
+                    return False
 
                 # Process the data.
                 # Note that the final message can have a buffer or might be empty. In that case the last data will be an empty bytearray().
@@ -679,6 +695,9 @@ class FiberManager(IFiberManager):
                     if dataContext is None and isDataTransmissionDone is False:
                         raise Exception("Sage Fiber message has is missing the data context.")
                     context.DataContext = dataContext
+                elif isDataTransmissionDone and msg.StatusCode() >= 300:
+                    # A failure after partial audio must not inherit the first chunk's 200.
+                    context.StatusCode = msg.StatusCode()
 
                  # Append the data.
                 context.Data.append(buffer)

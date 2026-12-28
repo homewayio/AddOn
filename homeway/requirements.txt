@@ -6,7 +6,7 @@
 # octowebsocket_client
 #   We forked this package so we could add a flag to disable websocket frame masking when sending messages, which got us a 30% CPU reduction.
 #   For a full list of changes, reasons, and version details, see the repo readme.md
-#   For the source lib, we must be on version 1.6 due to a bug before that version.
+#   The wrapper uses WebSocketApp.cancel_event from the 1.10.0 fork to cancel pending connections.
 # dnspython
 #	We depend on a feature that was released with 2.3.0, so we need to require at least that.
 # zstandard
@@ -23,7 +23,7 @@
 #   zeroconf - Used internally in the wyoming lib for service discovery.
 #   sentry-sdk - For error reporting. We want to keep this as current as possible to get the latest fixes and features.
 #
-octowebsocket_client==1.9.1
+octowebsocket_client==1.10.0
 octoflatbuffers==24.3.27
 # Keep these as current as possible.
 requests>=2.32.3,<3.0

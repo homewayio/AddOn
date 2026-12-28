@@ -5,6 +5,7 @@ import logging
 from typing import Any, Optional
 
 from ..buffer import Buffer
+from ..compression import CompressionError
 from ..sentry import Sentry
 from ..streammsgbuilder import StreamMsgBuilder
 from ..interfaces import ISession, IWebStream, IWebStreamHelper
@@ -141,6 +142,13 @@ class WebStreamImpl(threading.Thread, IWebStream):
         with DebugProfiler(self.Logger, DebugProfilerFeatures.WebStream):
             try:
                 self.mainThread()
+            except CompressionError as e:
+                # Codec state belongs to this stream only. A control-only close
+                # without a success flag tells the service to fail this request,
+                # including an already-started response, and keep other streams.
+                if not self.IsClosed:
+                    Sentry.OnException(f"Compression failed in web stream [{self.Id}].", e)
+                    self.Close()
             except Exception as e:
                 Sentry.OnException("Exception in web stream ["+str(self.Id)+"] connect loop.", e)
                 self.Session.OnSessionError(0)

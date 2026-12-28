@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import time
 import copy
@@ -58,6 +59,9 @@ class HomeContext(IHomeContext):
         # Setup the worker thread
         self.WorkerGoEvent = threading.Event()
         self.WorkerThread = threading.Thread(target=self._Worker)
+        # Only the cache worker submits a batch, and it waits for all five responses.
+        # Reuse the same bounded workers across reconnects instead of starting threads per query.
+        self.RegistryPool = concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="HaRegistry")
 
         # Setup the cached data
         self.CacheVersion = 0
@@ -305,7 +309,12 @@ class HomeContext(IHomeContext):
             if self.IsDelayedCacheUpdateThreadRunning is False:
                 capturedCacheVersion = self.CacheVersion
                 self.IsDelayedCacheUpdateThreadRunning = True
-                threading.Thread(target=delayedThread).start()
+                try:
+                    threading.Thread(target=delayedThread).start()
+                except RuntimeError:
+                    # The immediate refresh below is sufficient under thread pressure.
+                    self.IsDelayedCacheUpdateThreadRunning = False
+                    self.Logger.warning("Could not schedule a delayed registry refresh (%d active threads).", threading.active_count())
         # If this happens, we need to update the Home Context.
         self.WorkerGoEvent.set()
 
@@ -329,6 +338,7 @@ class HomeContext(IHomeContext):
 
                 # We either hit the timeout or got invoked, so we will run
                 start = time.time()
+                lifecycleVersion = self.EventHandler.LifecycleVersion
                 result = self._QueryAllObjects()
                 if result is None:
                     continue
@@ -345,6 +355,10 @@ class HomeContext(IHomeContext):
 
                 # Success!
                 self.MostRecentUpdateSuccess = True
+                # Use the raw registry after publishing the cache, outside CacheLock.
+                # Sage filtering and string truncation must never affect device deletion.
+                if result.Entities is not None:
+                    self.EventHandler.ReconcileAlexa(result.Entities["result"], lifecycleVersion)
 
             except Exception as e:
                 Sentry.OnException("HomeContext worker error", e)
@@ -354,62 +368,24 @@ class HomeContext(IHomeContext):
 
     # This does a query for all things, basically everything beyond state.
     def _QueryAllObjects(self) -> Optional["HomeContextQueryResult"]:
+        def query(kind:str) -> Optional[Dict[str, Any]]:
+            try:
+                return self.HaConnection.SendMsg({"type": f"config/{kind}_registry/list"}, waitForResponse=True)
+            except Exception as e:
+                Sentry.OnException(f"Home Context {kind} query failed.", e)
+                return None
+
         try:
-            s = threading.Semaphore(0)
             result = HomeContextQueryResult()
-            # A helper that will get the type and store it in the result.
-            def getThing(count:int, result:HomeContextQueryResult):
-                try:
-                    # Get the message type.
-                    msgType = None
-                    if count == 0:
-                        msgType = "config/entity_registry/list"
-                    elif count == 1:
-                        msgType = "config/device_registry/list"
-                    elif count == 2:
-                        msgType = "config/area_registry/list"
-                    elif count == 3:
-                        msgType = "config/floor_registry/list"
-                    elif count == 4:
-                        msgType = "config/label_registry/list"
-                    else:
-                        self.Logger.error(f"_QueryAll count out of range: {count}")
-                        return
-
-                    # Query for the info.
-                    response = self.HaConnection.SendMsg({"type" : msgType}, waitForResponse=True)
-
-                    # Convert the False failure to a None
-                    if response is not None:
-                        if count == 0:
-                            result.Entities = response
-                        elif count == 1:
-                            result.Devices = response
-                        elif count == 2:
-                            result.Areas = response
-                        elif count == 3:
-                            result.Floors = response
-                        elif count == 4:
-                            result.Labels = response
-                except Exception as e:
-                    Sentry.OnException(f"Home Context query all {type} exception.", e)
-                finally:
-                    s.release()
-
-            # Kick off all the queries in parallel.
-            total = 5
-            for i in range(total):
-                threading.Thread(target=getThing, args=(i, result)).start()
-
-            # Wait for all the queries to finish.
-            for _ in range(total):
-                #pylint: disable=consider-using-with
-                s.acquire(True, 10.0)
-
+            # Each SendMsg already bounds its own wait. A late reply must never
+            # mutate a result after the cache worker starts reading it.
+            (result.Entities, result.Devices, result.Areas, result.Floors, result.Labels) = self.RegistryPool.map(
+                query, ("entity", "device", "area", "floor", "label"))
             return result
-        except Exception as e:
+        except RuntimeError as e:
+            self.Logger.warning("Registry worker unavailable (%d active threads).", threading.active_count())
             Sentry.OnException("Home Context _QueryAllObjects error", e)
-        return None
+            return None
 
 
     # Parses the results, builds the output, and sets it.py
@@ -532,18 +508,21 @@ class HomeContext(IHomeContext):
             entityId = self._CopyAndGetId("id", e, entity, copyIntoDst=False)
             deviceId = self._CopyAndGetId("device_id", e, entity, copyIntoDst=False, warnIfMissing=False)
             areaId = self._CopyAndGetId("area_id", e, entity, copyIntoDst=False, warnIfMissing=False)
+            # Entity IDs are lookup keys. Clamping them like display text can merge
+            # two devices and route their updates to the wrong assistant.
+            haEntityId = e.get("entity_id")
+            if isinstance(haEntityId, str):
+                entity["entity_id"] = haEntityId
             # Keep a location for each satellite entity. One device can host satellites in different rooms.
-            satelliteId = e.get("entity_id", None)
-            if isinstance(satelliteId, str) and self._IsAssistEntityId(satelliteId):
+            if isinstance(haEntityId, str) and self._IsAssistEntityId(haEntityId):
                 # HA uses the entity's own area if the user set one. Otherwise the satellite inherits the device's area.
                 satelliteArea = areaId
                 if satelliteArea == HomeContext.NoneString:
                     satelliteArea = deviceAreas.get(deviceId, HomeContext.NoneString)
                 satelliteFloor = areas.get(satelliteArea, {}).get("floor_id", HomeContext.NoneString)
-                assistDeviceContexts.append(AssistantDeviceContext(satelliteId, deviceId, satelliteArea, satelliteFloor))
+                assistDeviceContexts.append(AssistantDeviceContext(haEntityId, deviceId, satelliteArea, satelliteFloor))
 
             # Add the rest of the data.
-            self._CopyPropertyIfExists("entity_id", e, entity)
             self._CopyPropertyIfExists("entry_category", e, entity)
             self._CopyPropertyIfExists("name", e, entity)
             self._CopyPropertyIfExists("original_name", e, entity)
@@ -789,24 +768,28 @@ class HomeContext(IHomeContext):
     def _ClampString(self, value:str) -> str:
         if value is None:
             return None
-        if len(value) > HomeContext.MaxStringLength:
-            return value[0:HomeContext.MaxStringLength]
-        return value
+        try:
+            return value[:HomeContext.MaxStringLength]
+        except SystemError:
+            # Preserve the exception but keep potentially sensitive entity text out of the log.
+            self.Logger.error("Home context string slicing failed (type=%s, length=%d).", type(value).__name__, len(value))
+            raise
 
 
     # Attempts to return the results from a HA message.
-    def _GetResultsFromHaMsg(self, name:str, root:Optional[Dict[str, Any]]) -> Optional[Any]:
-        if root is None:
+    def _GetResultsFromHaMsg(self, name:str, root:Optional[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
+        if not isinstance(root, dict):
             self.Logger.warning(f"GetHomeContext - {name} request had no root object.")
             return None
         success = root.get("success", False)
-        if not success:
+        if success is not True:
             self.Logger.warning(f"GetHomeContext - {name} request returned success false.")
             return None
 
         result = root.get("result", None)
-        if result is None:
-            self.Logger.warning(f"GetHomeContext - {name} request had no results object.")
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            self.Logger.warning(f"GetHomeContext - {name} request had invalid results.")
+            return None
         return result
 
 

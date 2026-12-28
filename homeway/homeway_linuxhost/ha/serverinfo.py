@@ -1,5 +1,4 @@
 import os
-import time
 import logging
 import threading
 from typing import Any, Optional, Dict
@@ -52,10 +51,15 @@ class ServerInfo:
     ServerUseHttps: bool = False
     UserConfigAccessToken: Optional[str] = None
     AllowXForwardedForHeader: bool = False
+    _ProbeLock = threading.Lock()
+    _ProbeCancelled = threading.Event()
+    _ProbeFailureReported = False
+    c_ProbeDelaysSec = (0, 2, 5)
 
 
     @staticmethod
     def SetServerInfo(serverIpOrHostname: str, serverPort: int, useHttps: bool, accessToken: Optional[str]):
+        ServerInfo.CancelXForwardedForProbe()
         ServerInfo.ServerIpOrHostname = serverIpOrHostname
         ServerInfo.ServerPort = serverPort
         ServerInfo.ServerUseHttps = useHttps
@@ -162,77 +166,94 @@ class ServerInfo:
         return None
 
 
-    # As long as the proxy setup is correct in the HA config, we can use X-Forwarded-For to get the real client IP.
-    # The addon will set the http HA config values correctly, but HA might need to be restarted before they take effect.
-    # If x-forwarded-for is not supported, HA will block the connection with a 400.
-    # This will detect if we can use it and set the SupportsXForwardedForHeader flag accordingly.
+    # A probe belongs to one authenticated HA connection. A late HTTP reply from a
+    # previous connection must not enable forwarding after HA changes its proxy settings.
+    @staticmethod
+    def CancelXForwardedForProbe() -> None:
+        with ServerInfo._ProbeLock:
+            ServerInfo._ProbeCancelled.set()
+            ServerInfo.AllowXForwardedForHeader = False
+
+
     @staticmethod
     def DetectXForwardedForHeaderSupportAsync(logger:logging.Logger) -> None:
-        # Run this in a separate thread so we don't block anything.
-        def threadFunc():
-            result = False
+        with ServerInfo._ProbeLock:
+            ServerInfo._ProbeCancelled.set()
+            ServerInfo.AllowXForwardedForHeader = False
+            cancelled = threading.Event()
+            ServerInfo._ProbeCancelled = cancelled
+
+        def threadFunc() -> None:
             try:
-                result = ServerInfo._DetectXForwardedForHeaderSupport(logger)
+                ServerInfo._DetectXForwardedForHeaderSupport(logger, cancelled)
             except Exception as e:
                 Sentry.OnException("_DetectXForwardedForHeaderSupport exception", e)
-            ServerInfo.AllowXForwardedForHeader = result
-        thread = threading.Thread(target=threadFunc)
-        thread.start()
+        threading.Thread(target=threadFunc, daemon=True).start()
 
 
     @staticmethod
-    def _DetectXForwardedForHeaderSupport(logger:logging.Logger) -> bool:
-        start = time.time()
+    def _DetectXForwardedForHeaderSupport(logger:logging.Logger, cancelled:threading.Event) -> None:
+        apiUrl = f"{ServerInfo.GetApiServerBaseUrl('http')}/api/"
+        protocol = "https" if ServerInfo.ServerUseHttps else "http"
+        frontendUrl = f"{protocol}://{ServerInfo.ServerIpOrHostname}:{ServerInfo.ServerPort}/"
+        apiHeaders = {"X-Forwarded-For": "8.8.8.8", "Authorization": f"Bearer {ServerInfo.GetAccessToken()}"}
+        # Only the API needs a token. A redirect cannot prove the original endpoint accepts the header.
+        probes = (("API", apiUrl, apiHeaders), ("frontend", frontendUrl, {"X-Forwarded-For": "8.8.8.8"}))
+        failures = 0
+        for target, url, headers in probes:
+            reason = ""
+            for delay in ServerInfo.c_ProbeDelaysSec:
+                if cancelled.wait(delay):
+                    return
+                try:
+                    response = requests.get(url, headers=headers, timeout=2, verify=False, allow_redirects=False)
+                    if response.status_code == 200:
+                        break
+                    if response.status_code == 400:
+                        # This is a definitive answer, not a startup race.
+                        with ServerInfo._ProbeLock:
+                            if cancelled.is_set():
+                                return
+                            ServerInfo._ProbeFailureReported = False
+                        logger.info(f"Home Assistant {target} rejected X-Forwarded-For. Check trusted proxies at https://homeway.io/s/http-config-guide")
+                        return
+                    reason = f"HTTP {response.status_code}"
+                except requests.exceptions.RequestException as e:
+                    reason = ServerInfo._ProbeFailureReason(e)
 
-        # Setup the message used when logging about this.
-        notEnabledMsg = "X-Forwarded-For header is NOT enabled on this Home Assistant server, enabling it might improve Homeway functionality. Learn More: https://homeway.io/s/http-config-guide"
-        if ServerInfo.GetAddonDockerSupervisorAccessToken() is not None:
-            notEnabledMsg = "X-Forwarded-For header is not enabled on this Home Assistant server. The addon will automatically enabled this on the next server restart."
+                failures += 1
+                logger.debug(f"X-Forwarded-For {target} check failed ({failures}): {reason}")
+            else:
+                # Report only the first exhausted retry budget until we get a definitive answer.
+                with ServerInfo._ProbeLock:
+                    if cancelled.is_set():
+                        return
+                    report = not ServerInfo._ProbeFailureReported
+                    ServerInfo._ProbeFailureReported = True
+                logger.warning(f"X-Forwarded-For disabled after {failures} failed checks. Home Assistant {target} at {url}: {reason}")
+                if report:
+                    Sentry.LogError("Home Assistant X-Forwarded-For checks failed repeatedly.", {"target": target, "reason": reason})
+                return
 
-        # Test the API endpoint
-        # Use the info from ServerInfo, which must be set by now.
-        apiBaseUrl = ServerInfo.GetApiServerBaseUrl("http")
-        url = f"{apiBaseUrl}/api/"
-        headers = {
-            "X-Forwarded-For" : "8.8.8.8",
-            "Authorization" : f"Bearer {ServerInfo.GetAccessToken()}",
-            "Content-Type" : "application/json",
-        }
-        logger.debug(f"Testing - X-Forwarded-For api support at {url}...")
-        try:
-            response = requests.get(url, headers=headers, timeout=0.5, verify=False)
-            if response.status_code == 400:
-                # 400 is the expected failure code when X-Forwarded-For is not supported.
-                logger.info(notEnabledMsg)
-                return False
-            if response.status_code != 200:
-                logger.info(f"X-Forwarded-For test unexpected status code {response.status_code} at {url}, took {time.time() - start:.3f} sec")
-                return False
-        except Exception as e:
-            Sentry.OnException(f"X-Forwarded-For api test result at {url}", e)
-            return False
-        logger.debug(f"Success - X-Forwarded-For api support at {url}...")
+        with ServerInfo._ProbeLock:
+            if cancelled.is_set():
+                return
+            ServerInfo.AllowXForwardedForHeader = True
+            ServerInfo._ProbeFailureReported = False
+        logger.info(f"X-Forwarded-For enabled after both Home Assistant checks passed ({failures} transient failures).")
 
-        # Web frontend test.
-        protocol = "https" if ServerInfo.ServerUseHttps is True else "http"
-        baseUrl = f"{protocol}://{ServerInfo.ServerIpOrHostname}:{ServerInfo.ServerPort}"
-        url = f"{baseUrl}/"
-        headers = {
-            "X-Forwarded-For" : "8.8.8.8",
-        }
-        logger.debug(f"Testing - X-Forwarded-For frontend support at {url}...")
-        try:
-            response = requests.get(url, headers=headers, timeout=0.5, verify=False)
-            if response.status_code == 400:
-                # 400 is the expected failure code when X-Forwarded-For is not supported.
-                logger.info(notEnabledMsg)
-                return False
-            if response.status_code != 200:
-                logger.info(f"X-Forwarded-For test unexpected status code {response.status_code} at {url}, took {time.time() - start:.3f} sec")
-                return False
-            # If we get here, both tests passed!
-            logger.info(f"X-Forwarded-For supported by this server and will be used. Took {time.time() - start:.3f} sec")
-            return True
-        except Exception as e:
-            Sentry.OnException(f"X-Forwarded-For frontend test result at {url}", e)
-            return False
+
+    @staticmethod
+    def _ProbeFailureReason(error:requests.exceptions.RequestException) -> str:
+        # Requests wraps the underlying DNS/socket error. Keep addresses and credentials
+        # out of telemetry by returning a fixed diagnostic instead of the exception text.
+        if isinstance(error, requests.exceptions.SSLError):
+            return "TLS failed. Check the configured HTTP or HTTPS scheme."
+        if isinstance(error, requests.exceptions.Timeout):
+            return "Timed out waiting for Home Assistant."
+        message = str(error).lower()
+        if "resolve" in message or "name resolution" in message or "getaddrinfo" in message:
+            return "DNS lookup failed. Check the hostname from the add-on."
+        if "refused" in message:
+            return "Connection refused. Check the configured port and Home Assistant listener."
+        return type(error).__name__

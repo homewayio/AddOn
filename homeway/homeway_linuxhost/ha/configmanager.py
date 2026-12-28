@@ -1,3 +1,4 @@
+import errno
 import os
 import logging
 import threading
@@ -87,9 +88,9 @@ class ConfigManager(IConfigManager):
         configPath = self._GetConfigFilePath(True)
         if configPath is None:
             return False
-        # Make sure we can open it, assume we can write it.
+        # Request both permissions without truncating or creating a configuration file.
         try:
-            with open(configPath, encoding="utf-8") as f:
+            with open(configPath, "r+", encoding="utf-8") as f:
                 f.readline()
                 return True
         except Exception:
@@ -163,7 +164,6 @@ class ConfigManager(IConfigManager):
             # HTTP config is managed separately through Home Assistant's WebSocket API once connected.
             assistantConfigUpdated = self._UpdateAssistantConfigIfNeeded(configFilePath)
             if not assistantConfigUpdated:
-                self.Logger.info("No config updates were needed.")
                 return
 
             # Start a refresh thread.
@@ -177,16 +177,18 @@ class ConfigManager(IConfigManager):
         # Open the file and read.
         foundGoogleAssistantConfig: bool = False
         foundAlexaConfig: bool = False
-        with open(configFilePath, "r", encoding="utf-8") as f:
-            # Look for the starting lines of the configs, since they must be exact.
-            # But remember they will have line endings, so we use startwith.
-            lines = f.readlines()
-            for line in lines:
-                lineLower = line.lower()
-                if lineLower.startswith("google_assistant:"):
-                    foundGoogleAssistantConfig = True
-                if lineLower.startswith("alexa:"):
-                    foundAlexaConfig = True
+        try:
+            with open(configFilePath, "r", encoding="utf-8") as f:
+                for line in f:
+                    lineLower = line.lower()
+                    if lineLower.startswith("google_assistant:"):
+                        foundGoogleAssistantConfig = True
+                    if lineLower.startswith("alexa:"):
+                        foundAlexaConfig = True
+        except PermissionError:
+            self.Logger.warning("Cannot read configuration.yaml. Grant Homeway read access to the Home Assistant config mount "
+                                "or follow the Alexa and Google Assistant guide at https://homeway.io/s/assistant-manual-setup")
+            return False
 
         if foundGoogleAssistantConfig and foundAlexaConfig:
             self.Logger.info("Google Assistant and Alexa configs found, no need to add them.")
@@ -220,8 +222,15 @@ class ConfigManager(IConfigManager):
         linesToAppend.append(lineEnding)
 
         # Add the config lines.
-        with open(configFilePath, "a", encoding="utf-8") as f:
-            f.writelines(linesToAppend)
+        try:
+            with open(configFilePath, "a", encoding="utf-8") as f:
+                f.writelines(linesToAppend)
+        except OSError as e:
+            if not isinstance(e, PermissionError) and e.errno != errno.EROFS:
+                raise
+            self.Logger.warning("Cannot append to configuration.yaml. Grant Homeway write access to the Home Assistant config mount "
+                                "or follow the Alexa and Google Assistant guide at https://homeway.io/s/assistant-manual-setup")
+            return False
 
         self.Logger.info(f"Config file updated with assistant configs. Alexa: {str(foundAlexaConfig is False)}, Google Assistant: {str(foundGoogleAssistantConfig is False)}")
         return True

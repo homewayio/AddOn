@@ -5,3 +5,8 @@ configuration:
     name: Log Level
     description: >-
       The log level to use for the app. Defaults to info, but debug is helpful for troubleshooting.
+  sage_port:
+    name: Sage Wyoming port
+    description: >-
+      Leave blank to use port 11027. If another service uses this port, choose an available TCP port
+      and update the Wyoming integration in Home Assistant to match.

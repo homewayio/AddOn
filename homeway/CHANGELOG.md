@@ -1,6 +1,14 @@
 <!-- https://developers.home-assistant.io/docs/add-ons/presentation#keeping-a-changelog -->
 <!-- This is used in the homeway UI to show updates, so keep it up to date. -->
 
+# 3.3.0
+
+- 🏠 Renamed a light or removed a switch? Homeway now keeps Alexa and Google Home in sync more reliably. It can also catch up on missed Alexa device changes after a restart.
+- 🎙️ Sage now retries discovery if your network isn't ready yet. You can still connect directly while it retries.
+- ⚙️ If another app uses port 11027, you can now pick a different **Sage Wyoming port** in the Homeway configuration. If you change it, update the Wyoming integration in Home Assistant to match.
+- 📱 Improved remote access when you switch dashboards, reopen the app, or reconnect after a network interruption.
+- 🛠️ Fixed an issue that could trigger an unnecessary restart when Homeway couldn't write to your Home Assistant configuration.
+
 # 3.2.0
 
 - 💬 Hands-free follow-ups are here! On Home Assistant 2026.12+ with a supported voice satellite, you can answer Sage's questions without repeating the wake word.

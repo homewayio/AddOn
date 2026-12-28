@@ -1,5 +1,6 @@
 import platform
 import logging
+from urllib.parse import urlsplit
 from typing import Dict, Optional, Union
 
 import requests
@@ -91,20 +92,10 @@ class HttpRequest:
     # Can throw if there's a string issue.
     @staticmethod
     def ParseOutPath(uri:str) -> str:
-        # Start the path at 0, assuming a relative URL.
-        pathStart = 0
-        protocolEnd = uri.find("://")
-        if protocolEnd != -1:
-            # If there's a protocol start, parse to the end of the hostname and possible port.
-            pathStart = uri.find("/", protocolEnd+3)
-            # If this is an absolute URL with no path, return a /.
-            if pathStart == -1:
-                return "/"
-        # Remove the query string, if there is one.
-        queryStart = uri.find("?", pathStart)
-        if queryStart == -1:
-            queryStart = len(uri)
-        return uri[pathStart:queryStart]
+        # Keep the hot relative path cheap. A query value can itself contain "://".
+        if uri.startswith("/"):
+            return uri.partition("?")[0]
+        return urlsplit(uri).path or "/"
 
 
     # Handles making all http calls out of the plugin to OctoPrint or other services running locally on the device or
@@ -300,6 +291,12 @@ class HttpRequest:
         # Try to get the local IP of this device and try to use the same ports with it.
         # We build these full URLs after the failures so we don't try to get the local IP on every call.
         localIp = LocalIpHelper.TryToGetLocalIpOfConnectionTarget()
+        if not localIp:
+            # A webcam may still be reachable on localhost without a route to the LAN.
+            if fallbackWebcamUrl is not None:
+                ret = HttpRequest.MakeHttpCallAttempt(logger, "Webcam hardcode fallback", method, fallbackWebcamUrl, headers, data, mainResult, True, None, allowRedirects)
+                return ret.Result
+            return mainResult
 
         # We should have a fallbackLocalIpHttpProxySuffix if we are here.
         if fallbackLocalIpHttpProxySuffix is None:
@@ -378,51 +375,23 @@ class HttpRequest:
         # Prepare the body, if there is one.
         scopedBodyContext:Optional[Union[UploadBodyReadContext, MultipartFormUploadBodyReadContext]] = None
         requestBodyDataObject:Union[BufferedReaderBytesOrNone, MultipartFormUploadBodyReader] = None
-        if data is not None:
-            if isinstance(data, Buffer):
-                # If we were passed a buffer, use it directly. We don't own it, so we don't clean it up.
-                requestBodyDataObject = data.GetBytesLike()
-            elif isinstance(data, UploadBody):
-                # If we have a UploadBody, first see if there's any data in it. If not, we just pass None.
-                if data.HasData:
-                    scopedBodyContext = data.OpenForRequest()
-                    requestBodyDataObject = scopedBodyContext.GetData()
-            elif isinstance(data, MultipartFormUploadBody):
-                scopedBodyContext = data.OpenForRequest()
-                requestBodyDataObject = scopedBodyContext.GetData()
-
-        # Now if we have a scope, enter it and do the work.
         response = None
         try:
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+            # OpenForRequest registers a reader before GetData opens the file.
+            # Keep both inside the cleanup guard, including descriptor exhaustion.
+            try:
+                if isinstance(data, Buffer):
+                    requestBodyDataObject = data.GetBytesLike()
+                elif isinstance(data, MultipartFormUploadBody) or (isinstance(data, UploadBody) and data.HasData):
+                    scopedBodyContext = data.OpenForRequest()
+                    requestBodyDataObject = scopedBodyContext.GetData()
+            except Exception as e:
+                # A missing or unreadable finalized body is specific to this
+                # request. Never replay it as an empty upload on another port.
+                logger.warning("Failed to open the upload body (%s).", type(e).__name__)
+                if mainResult is not None:
+                    mainResult.Free()
+                return HttpRequest.AttemptResult(True, HttpResult.Error(502, url, isFallback))
 
             try:
                 # Try to make the http call.
@@ -465,7 +434,7 @@ class HttpRequest:
                     # Reset the body stream if we have one.
                     if scopedBodyContext is not None:
                         scopedBodyContext.SeekToStart()
-                    response = HttpSessions.GetSession(url).request(
+                    retryResponse = HttpSessions.GetSession(url).request(
                                 method,
                                 url,
                                 headers={"Accept-Encoding": "identity"},
@@ -473,6 +442,12 @@ class HttpRequest:
                                 timeout=1800, allow_redirects=False, stream=True, verify=False)
                 except Exception as e:
                     logger.info(attemptName + " http NO HEADERS URL threw an exception: "+str(e))
+                else:
+                    # Preserve a real 431 if the retry itself failed. Once
+                    # replaced, promptly close its unread streamed response.
+                    if response is not None:
+                        response.__exit__(None, None, None)
+                    response = retryResponse
         finally:
             requestBodyDataObject = None
             if scopedBodyContext is not None:
@@ -480,9 +455,18 @@ class HttpRequest:
 
         # Check if we got a valid response.
         if response is not None and response.status_code != 404:
+            if mainResult is not None:
+                mainResult.Free()
             # We got a valid response, we are done.
             # Return true and the result object, so it can be returned.
             return HttpRequest.AttemptResult(True, HttpRequest._BuildResult(logger, response, url, isFallback))
+
+        # Only the original 404 can be returned after a later fallback.
+        # Discarding unread response bodies costs connection reuse but avoids
+        # buffering error pages or retaining sockets across repeated misses.
+        if response is not None and isFallback and (nextFallbackUrl is not None or mainResult is not None):
+            response.__exit__(None, None, None)
+            response = None
 
         # Check if we have another fallback URL to try.
         if nextFallbackUrl is not None:

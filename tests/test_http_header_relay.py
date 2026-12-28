@@ -177,6 +177,7 @@ class HttpHeaderRelayTests(unittest.TestCase):
         self.helper = WebStreamHttpHelper.__new__(WebStreamHttpHelper)
         self.helper.Id = 1
         self.helper.Logger = self.logger
+        self.helper.IsClosed = False
         self.helper.BodyReadUseReadInto = True
         self.helper.BodyReadContentFallbackOffset = 0
 
